@@ -579,10 +579,10 @@ class CortexLive:
 
         while self.running:
             try:
-                topic, msg = await self.zmq_sub.recv_multipart(flags=zmq.NOBLOCK)
+                topic, msg = await self.zmq_sub.recv_multipart()
                 await self._process_message(topic.decode(), msg)
             except zmq.Again:
-                await asyncio.sleep(0.01)
+                continue
             except Exception as e:
                 logging.error(f"ZMQ error: {e}")
                 await asyncio.sleep(1)

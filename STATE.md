@@ -260,7 +260,7 @@ sha256sum ea/V10_EA.ex4
 
 # Bridge
 sha256sum core/v10/v10_bridge_v11.py
-# 80413a930df5ec8ecde0dc26ad1d998188bd09c3d23fcc6f1f0f9ea6ffc473df
+# 7b03b850dc945f20e6c9532566ce4c8976df2fcd903063b8af644f569bc86304
 ```
 
 ---
@@ -279,3 +279,7 @@ Contournement MT4 ce soir : `ReplayOnInit=false`. Cortex : `observe_only=True` p
 SHA-256 Bridge ci-dessus calculé sur les octets du fichier après patch (convention Git LF). SHA-256 EA fourni par Søn, binaire non relu dans cette revue bornée.
 L'ancien statut live ci-dessus est historique : aucune nouvelle preuve de capture réelle dans cette revue.
 Prochain geste : recette réelle MT4 → Bridge → DB → Cortex après ouverture, puis health check `--require-live`.
+
+## Lot CPU/IO — 2026-11-29
+
+Bridge : flush SQLite 1000 ms, file disque désactivée par défaut, commit conditionné par `_dirty`. Cortex : réception ZMQ passive. Tests ciblés : 29 passed. SHA-256 Bridge ci-dessus calculé sur les octets locaux du lot CPU/IO.

@@ -73,7 +73,8 @@ class BridgeConfig:
     # Queue disque (persistance)
     queue_dir: str = "data/bridge_queue"
     queue_max_size_mb: int = 100
-    queue_flush_interval_ms: int = 100
+    queue_flush_interval_ms: int = 1000
+    disk_queue_enabled: bool = False
 
     # Fatman
     fatman_version: str = FATMAN_VERSION
@@ -464,6 +465,7 @@ class DBManager:
         self.conn_forming: Optional[sqlite3.Connection] = None
         self.conn_closed: Optional[sqlite3.Connection] = None
         self.conn_ticks: Optional[sqlite3.Connection] = None
+        self._dirty: bool = False
         self._init_connections()
 
     def _init_connections(self):
@@ -548,6 +550,7 @@ class DBManager:
 
         sql = f"INSERT INTO {table} ({cols}) VALUES ({placeholders}) ON CONFLICT(symbol, bar_time) DO UPDATE SET {updates}"
         self.conn_forming.execute(sql, list(vals.values()))
+        self._dirty = True
     
     def _get_tf_seconds(self, tf: str) -> int:
         tf_map = {"m1": 60, "m5": 300, "m15": 900, "m30": 1800, "h1": 3600, "h4": 14400, "d1": 86400, "w1": 604800}
@@ -615,6 +618,7 @@ class DBManager:
         placeholders = ", ".join(["?"] * len(vals))
         sql = f"INSERT INTO {table} ({cols}) VALUES ({placeholders}) ON CONFLICT(symbol, bar_time) DO NOTHING"
         self.conn_closed.execute(sql, list(vals.values()))
+        self._dirty = True
 
     def write_tick(self, tick_data: dict):
         table = "ticks_m1_template"
@@ -630,11 +634,15 @@ class DBManager:
         # Use INSERT OR REPLACE to handle concurrent EAs sending same timestamp
         sql = f"INSERT OR REPLACE INTO {table} ({', '.join(cols)}) VALUES ({placeholders})"
         self.conn_ticks.execute(sql, vals)
+        self._dirty = True
 
-    def commit(self):
+    def commit(self, force: bool = False):
+        if not self._dirty and not force:
+            return
         for conn in [self.conn_forming, self.conn_closed, self.conn_ticks]:
             if conn:
                 conn.commit()
+        self._dirty = False
 
     def close(self):
         for conn in [self.conn_forming, self.conn_closed, self.conn_ticks]:
@@ -737,7 +745,10 @@ class V10BridgeV11:
         self.db = DBManager(config)
         self.parser = EAMessageParser()
         self.fatman_factory = FatmanFactory(config.gap_model_path)
-        self.queue = DiskQueue(config.queue_dir, config.queue_max_size_mb)
+        if config.disk_queue_enabled:
+            self.queue = DiskQueue(config.queue_dir, config.queue_max_size_mb)
+        else:
+            self.queue = None
 
         # ZeroMQ
         self.zmq_ctx = zmq.asyncio.Context()
@@ -816,7 +827,8 @@ class V10BridgeV11:
         # Background tasks
         asyncio.create_task(self._flush_loop())
         asyncio.create_task(self._stats_loop())
-        asyncio.create_task(self._queue_drain_loop())
+        if self.queue is not None:
+            asyncio.create_task(self._queue_drain_loop())
 
         async with server:
             await server.serve_forever()
@@ -961,7 +973,6 @@ class V10BridgeV11:
             if self.metrics.enabled:
                 self.metrics.record_message_published(f"closed.{tf}")
 
-        # Write to disk queue (MessagePack)
         queue_item = {
             "tf": tf,
             "is_forming": is_forming,
@@ -970,7 +981,8 @@ class V10BridgeV11:
             "snapshot": payload,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-        self.queue.push(queue_item)
+        if self.queue is not None:
+            self.queue.push(queue_item)
 
         # Write to Shared Memory Ring Buffer
         if self.shm:
@@ -1081,6 +1093,8 @@ class V10BridgeV11:
             self._log_stats()
 
     async def _queue_drain_loop(self):
+        if self.queue is None:
+            return
         while self.running:
             await asyncio.sleep(5)
             if self.queue.pending_count() > 0:
@@ -1090,7 +1104,7 @@ class V10BridgeV11:
 
     def _log_stats(self):
         uptime = time.time() - self.stats["start_time"]
-        self.stats["queue_pending"] = self.queue.pending_count()
+        self.stats["queue_pending"] = self.queue.pending_count() if self.queue else 0
 
         if self.metrics.enabled:
             self.metrics.set_queue_size(self.stats["queue_pending"])
@@ -1104,7 +1118,7 @@ class V10BridgeV11:
 
     def stop(self):
         self.running = False
-        self.db.commit()
+        self.db.commit(force=True)
         self.db.close()
         if self.zmq_pub:
             self.zmq_pub.close()

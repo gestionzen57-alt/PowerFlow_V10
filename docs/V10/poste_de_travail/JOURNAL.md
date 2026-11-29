@@ -63,3 +63,7 @@ Circuit partagé documenté pour ZCode, Gemini et Codex. Prochaine action : ouvr
 
 ## 2026-11-29T17:09:17Z — Correctif monitor v11
 Correctif du busy-wait 100% CPU dans scripts/v10_monitor.py : recv_multipart() attend RCVTIMEO=1000 ; bloc duplique supprime. Validation ciblee : 23 passed (tests/test_v10_monitor_v11.py, PYTHONUTF8=1). Aucun ordre broker ni recette d'ouverture.
+
+## 2026-11-29T22:03:00Z — Lot CPU/IO Bridge v11 et Cortex Live
+
+Flush SQLite 1000 ms ; `disk_queue_enabled=False` ; commit seulement si `_dirty` (forcé à l'arrêt) ; Cortex ZMQ en réception passive. Tests ciblés : 29 passed. SHA-256 Bridge : 7b03b850dc945f20e6c9532566ce4c8976df2fcd903063b8af644f569bc86304. Prochain geste : recette de capture live en lecture seule.
