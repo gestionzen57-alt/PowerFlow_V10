@@ -32,3 +32,7 @@
 ## Connexion GitHub privee — 29 novembre 2026
 Depot PowerFlow_V10 configure sur origin. Premiere publication sur main depuis le code courant, avec historique anterieur conserve localement sur archive/pre-github-20261129. Bases, fichiers runtime et configuration privee exclus. GPT est mandate pour les commits cibles et les publications apres verification. scripts/v10_git_push.ps1 publie la branche courante et compare le commit distant. Ce fonctionnement intervient pendant les sessions, sans tache horaire autonome. Les bases necessitent une sauvegarde distincte.
 
+
+## 29 novembre 2026 — Collaboration
+
+Circuit partagé documenté pour ZCode, Gemini et Codex. Prochaine action : ouvrir le premier lot dans un dossier dédié.

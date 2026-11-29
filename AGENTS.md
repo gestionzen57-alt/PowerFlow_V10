@@ -332,3 +332,7 @@ Pour « Reprends PowerFlow V10 », lire la dernière entrée du [journal de repr
 ## Publication GitHub deleguee a GPT
 
 Mandat utilisateur du 29 novembre 2026. GPT gere les commits et publications de PowerFlow_V10. Apres revue des changements et tests adaptes, creer un commit cible puis executer `powershell -NoProfile -File scripts/v10_git_push.ps1`. Ce script verifie le commit distant. Le depot prive est https://github.com/gestionzen57-alt/PowerFlow_V10. Les bases et configurations privees restent locales. L ancien historique reste sur la branche locale archive/pre-github-20261129.
+
+## Collaboration ZCode et Gemini
+
+Appliquer [le circuit de collaboration](docs/V10/poste_de_travail/COLLABORATION.md) avant tout travail parallèle.
