@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""
+PowerFlow V10 — Health Check
+Verifies bridge, databases, ZeroMQ, EA files for production readiness.
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+# Configuration
+BRIDGE_HOST = "127.0.0.1"
+BRIDGE_PORT = 31685
+ZMQ_PORT = 5555
+DB_FORMING = "data/v10_forming.db"
+DB_CLOSED = "data/v10_closed.db"
+DB_TICKS = "data/v10_ticks_m1.db"
+EA_SOURCE = "ea/V10_EA.mq4"
+EA_COMPILED = "ea/V10_EA.ex4"
+
+TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1"]
+SYMBOL = "GBPUSD"
+
+
+def check_port(host: str, port: int, name: str) -> tuple[bool, str]:
+    """Test TCP connection to a port."""
+    try:
+        s = socket.socket()
+        s.settimeout(2)
+        result = s.connect_ex((host, port))
+        s.close()
+        if result == 0:
+            return True, f"✅ {name}: OPEN on {host}:{port}"
+        else:
+            return False, f"❌ {name}: CLOSED on {host}:{port}"
+    except Exception as e:
+        return False, f"❌ {name}: ERROR - {e}"
+
+
+def check_zmq() -> tuple[bool, str]:
+    """Test ZeroMQ connection."""
+    try:
+        import zmq
+        ctx = zmq.Context()
+        sub = ctx.socket(zmq.SUB)
+        sub.setsockopt_string(zmq.SUBSCRIBE, "")
+        sub.connect(f"tcp://{BRIDGE_HOST}:{ZMQ_PORT}")
+        sub.setsockopt(zmq.RCVTIMEO, 3000)
+        try:
+            topic, msg = sub.recv_multipart(flags=zmq.NOBLOCK)
+            sub.close()
+            ctx.term()
+            return True, f"✅ ZeroMQ: CONNECTED | Topic: {topic.decode()}"
+        except zmq.Again:
+            sub.close()
+            ctx.term()
+            return True, "✅ ZeroMQ: CONNECTED | No messages yet (normal if no EAs)"
+        except Exception as e:
+            sub.close()
+            ctx.term()
+            return False, f"❌ ZeroMQ: ERROR - {e}"
+    except ImportError:
+        return False, "❌ ZeroMQ: pyzmq not installed"
+    except Exception as e:
+        return False, f"❌ ZeroMQ: ERROR - {e}"
+
+
+def check_db(db_path: str, db_name: str) -> tuple[bool, str]:
+    """Check database exists, size, tables, freshness."""
+    try:
+        if not os.path.exists(db_path):
+            return False, f"❌ {db_name}: NOT FOUND at {db_path}"
+
+        size_mb = os.path.getsize(db_path) / (1024 * 1024)
+
+        conn = sqlite3.connect(db_path, timeout=5)
+        conn.row_factory = sqlite3.Row
+
+        # Get tables
+        tables = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+        ).fetchall()
+
+        results = [f"✅ {db_name}: {size_mb:.1f} MB | {len(tables)} tables"]
+
+        # Check each timeframe table
+        for tf in TIMEFRAMES:
+            table = f"{db_name.split('.')[0].replace('v10_', '')}_{tf.lower()}"
+            try:
+                count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE symbol=?", (SYMBOL,)).fetchone()[0]
+                last_row = conn.execute(
+                    f"SELECT MAX(bar_time) as max_time FROM {table} WHERE symbol=?", (SYMBOL,)
+                ).fetchone()
+                if last_row and last_row[0]:
+                    last_ts = int(last_row[0])
+                    last_dt = datetime.fromtimestamp(last_ts, tz=timezone.utc).strftime("%H:%M:%S UTC")
+                    lag_min = (time.time() - last_ts) / 60
+                    if lag_min < 10:
+                        status = "🟢"
+                    elif lag_min < 60:
+                        status = "🟡"
+                    else:
+                        status = "🔴"
+                    results.append(f"    {status} {tf}: {count} bars | last: {last_dt} (lag: {lag_min:.0f} min)")
+                else:
+                    results.append(f"    ⚪ {tf}: {count} bars | no data")
+            except sqlite3.OperationalError:
+                results.append(f"    ⚪ {tf}: table not found")
+
+        conn.close()
+        return True, "\n".join(results)
+
+    except Exception as e:
+        return False, f"❌ {db_name}: ERROR - {e}"
+
+
+def check_ea_files() -> tuple[bool, str]:
+    """Check EA source and compiled files exist."""
+    results = []
+
+    if os.path.exists(EA_SOURCE):
+        size = os.path.getsize(EA_SOURCE)
+        results.append(f"✅ V10_EA.mq4: FOUND ({size:,} bytes)")
+    else:
+        results.append(f"❌ V10_EA.mq4: NOT FOUND at {EA_SOURCE}")
+
+    if os.path.exists(EA_COMPILED):
+        size = os.path.getsize(EA_COMPILED)
+        results.append(f"✅ V10_EA.ex4: COMPILED ({size:,} bytes)")
+    else:
+        results.append(f"❌ V10_EA.ex4: NOT FOUND at {EA_COMPILED}")
+
+    return all("✅" in r for r in results), "\n".join(results)
+
+
+def check_bridge_stats() -> str:
+    """Try to get bridge stats from log or process."""
+    # This is a placeholder - bridge stats are in its log output
+    return "ℹ️  Bridge stats: check bridge terminal output (STATS line every 30s)"
+
+
+def main():
+    print("\n" + "=" * 70)
+    print("  PowerFlow V10 — HEALTH CHECK")
+    print(f"  {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}")
+    print("=" * 70)
+
+    all_ok = True
+
+    # 1. Bridge TCP Port
+    print("\n🔌 CONNECTIVITY")
+    ok, msg = check_port(BRIDGE_HOST, BRIDGE_PORT, "Bridge TCP")
+    print(msg)
+    all_ok &= ok
+
+    # 2. ZeroMQ
+    ok, msg = check_zmq()
+    print(msg)
+    all_ok &= ok
+
+    # 3. Databases
+    print("\n💾 DATABASES")
+    for db_path, db_name in [
+        (DB_FORMING, "v10_forming.db (hot)"),
+        (DB_CLOSED, "v10_closed.db (cold)"),
+        (DB_TICKS, "v10_ticks_m1.db (scalping)"),
+    ]:
+        ok, msg = check_db(db_path, db_name)
+        print(msg)
+        all_ok &= ok
+
+    # 4. EA Files
+    print("\n📄 EA FILES")
+    ok, msg = check_ea_files()
+    print(msg)
+    all_ok &= ok
+
+    # 5. Bridge Stats Info
+    print("\n📊 BRIDGE STATS")
+    print(check_bridge_stats())
+
+    # Summary
+    print("\n" + "=" * 70)
+    if all_ok:
+        print("  ✅ ALL CHECKS PASSED — V10 READY FOR DEPLOYMENT")
+    else:
+        print("  ❌ SOME CHECKS FAILED — REVIEW ABOVE")
+    print("=" * 70 + "\n")
+
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,39 @@
+{
+  "confiance_min": 70,
+  "nb_principes_min": 2,
+  "session_scales": {},
+  "updated_at": "2026-07-31T09:48:29.555623+00:00",
+  "applied_by": "v9_auto_promote_stars_phase3",
+  "version": 1,
+  "blacklisted_contexts": [
+    {
+      "principle_id": "GRAMMAR_PULLBACK_ADAPTIVE",
+      "session": "asie",
+      "regime": "RETOUR_EQUILIBRE",
+      "reason": "edge_decay"
+    },
+    {
+      "principle_id": "GRAMMAR_PULLBACK_ADAPTIVE",
+      "session": "asie",
+      "regime": "NEUTRE",
+      "reason": "edge_decay"
+    },
+    {
+      "principle_id": "GRAMMAR_PULLBACK",
+      "session": "asie",
+      "regime": "RETOUR_EQUILIBRE",
+      "reason": "edge_decay"
+    },
+    {
+      "principle_id": "GRAMMAR_PULLBACK",
+      "session": "asie",
+      "regime": "NEUTRE",
+      "reason": "edge_decay"
+    }
+  ],
+  "principle_active_ids_override": [
+    "GRAVITY_RESPRING_NODE",
+    "POWER_ANGLE_BREAK_TO_PRICE_IMPACT",
+    "PRICE_LAG_AT_NODE_BIRTH"
+  ]
+}

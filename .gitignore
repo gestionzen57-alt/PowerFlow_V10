@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# DB (jamais commités)
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/*.db-journal
+
+# Runtime
+logs/
+reports/
+.tmp_v10live/
+*.tmp
+
+# Secrets
+.env
+config/telegram.json
+config/telegram.json.bak*
+config/dashboard.json
+config/dashboard_certs/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Artefacts
+nonexistent_xyz.db
+NUL
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.pem
+*.key

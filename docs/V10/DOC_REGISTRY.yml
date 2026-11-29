@@ -1,0 +1,80 @@
+# DOC_REGISTRY.yml — PowerFlow V10 · Sprint 25 LIVE
+# Mis à jour : 2026-08-08 22:10 CEST — Promotion S25 → LIVE
+
+version: "S25-LIVE"
+branch: feat/v9-foundation-clean
+last_commit: d4184026
+
+docs:
+  - path: docs/V10/SPRINT_24_ROADMAP.md
+    status: DONE
+    sprint: S24
+  - path: docs/V10/GO_NO_GO_PROMOTION.md
+    status: ACTIVE
+    sprint: S24
+  - path: docs/V10/SPRINT_25_ROADMAP.md
+    status: ACTIVE
+    sprint: S25
+  - path: docs/V10/AUDIT_S24_2026-08-08.md
+    status: DONE
+    sprint: S24
+  - path: docs/V10/PLAYBOOK_CEO_S25_LIVE.md
+    status: ACTIVE
+    sprint: S25
+    priority: CRITIQUE
+
+scripts_s25:
+  - name: v10_circuit_breaker.py
+    role: Arrêt urgence LIVE (DD/streak/drift/latency)
+    cron: make breaker
+    status: ACTIF
+  - name: v10_live_gate.py
+    role: Validation GO/NO-GO G1-G4 par paire
+    cron: make live-gate
+    status: ACTIF
+  - name: v10_paper2live.py
+    role: Bascule paper → live réel MT5
+    cron: manuel CEO
+    status: ACTIF
+  - name: v10_live_monitor.py
+    role: Monitoring temps réel WR/DD/streak
+    cron: make monitor (loop 300s)
+    status: ACTIF
+
+scripts_s24:
+  - name: v10_thompson_tuner.py
+    role: Calibrage priors Thompson par session ICT
+    cron: make thompson
+  - name: v10_session_filter.py
+    role: Filtre Kill Zone ICT
+    cron: cron nuit étape 4
+  - name: v10_gate_adaptive.py
+    role: Gate GO/NO-GO adaptatif
+    cron: make gate
+  - name: v10_closed_loop.py
+    role: Closed loop adaptatif complet
+    cron: make loop
+  - name: v10_resolve_outcomes.py
+    role: Résolution outcomes unifiée (auto/native/behavior/paper)
+    cron: cron nuit étape 8
+  - name: apply_migrations.py
+    role: Runner SQL auto avec tracking SHA256
+    cron: cron nuit étape 1
+  - name: check_mt5_live.py
+    role: Vérification connexion MT5 Windows
+    cron: cron nuit étape 2
+  - name: v10_rl_shadow_rerun.py
+    role: Shadow rerun RL EURUSD+USDJPY
+    cron: make shadow
+  - name: v10_walkforward_30d.py
+    role: Walk-forward 30j
+    cron: make walkforward
+
+archived:
+  - v10_resolve_outcomes_native.py
+  - v10_behavior_resolve_outcomes.py
+  - v10_night_cron_LEGACY.sh
+  - v10_currency_behavior_demo.py
+  - v10_currency_strength_demo.py
+  - v10_strategy_demo.py
+  - v10_vsa_demo.py

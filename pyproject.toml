@@ -1,0 +1,95 @@
+# PowerFlow V10 — pyproject.toml (PEP 621 + ruff config)
+# Projet autonome — séparé de V9 le 2026-08-14.
+# Stack quant complète : scipy, statsmodels, sklearn, hmmlearn, ruptures, arch, plotly, finta.
+
+[project]
+name = "powerflow-v10"
+version = "1.0.0"
+description = "PowerFlow V10 — système cognitif financier auto-apprenant (CHASSEUR, score qualité 0-10)"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+keywords = ["forex", "quant", "cognitive", "hmm", "changepoint", "edge-fund", "chasseur"]
+authors = [
+    {name = "Søn (PowerFlow V10 CEO)", email = "noreply@powerflow.local"}
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+
+dependencies = [
+    "pyyaml>=6.0",
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "scipy>=1.10",
+    "statsmodels>=0.14",
+    "scikit-learn>=1.4",
+    "hmmlearn>=0.3",
+    "ruptures>=1.1",
+    "arch>=7.0",
+    "plotly>=5.0",
+    "finta>=1.3",
+    "python-dotenv>=1.0",
+    "sqlite-utils>=3.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0", "pytest-asyncio>=0.21", "ruff>=0.1.0"]
+broker = ["MetaTrader5>=5.0.50"]
+
+[project.urls]
+"Source code" = "https://github.com/gestionzen57-alt/PowerFlow_V10"
+"Documentation" = "https://github.com/gestionzen57-alt/PowerFlow_V10/blob/main/docs/V10/"
+
+# ── Ruff config ─────────────────────────────────────────────
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = [
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    "logs",
+    "data",
+    "output",
+    "node_modules",
+    "reports",
+]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP"]
+ignore = ["E501", "B008", "B904", "E402"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["F401", "F811", "E402"]
+"scripts/*" = ["E402"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+[tool.ruff.lint.isort]
+known-first-party = ["core", "scripts"]
+combine-as-imports = true
+
+# ── Pytest config ──────────────────────────────────────────
+[tool.pytest.ini_options]
+markers = [
+    "slow: tests lents (skip en CI rapide)",
+    "v10_live: Tests nécessitant connexion live MT5 ou Telegram",
+    "v10_db_heavy: Tests nécessitant v9_forces.db — skip en CI léger",
+]
+minversion = "7.0"
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = ["-ra", "--strict-markers", "--tb=short"]
+filterwarnings = ["ignore::DeprecationWarning:"]

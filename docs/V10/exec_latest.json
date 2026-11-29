@@ -1,0 +1,57 @@
+{
+  "phase": "C — Exécution & Microstructure",
+  "timestamp_utc": "2026-11-29T08:37:19.231626+00:00",
+  "verdict_global": "HOLD",
+  "verdicts": [
+    "NO-GO",
+    "GO",
+    "GO",
+    "ERROR"
+  ],
+  "summary": {
+    "n_go": 2,
+    "n_nogo": 1,
+    "n_total": 4
+  },
+  "latency": {
+    "n_forces": 100,
+    "n_signals": 100,
+    "n_decisions": 100,
+    "latency_capture_signal_ms": 94838.97,
+    "latency_signal_decision_ms": 15.62,
+    "latency_total_ms": 94854.59,
+    "budget_v9_ms": 100,
+    "budget_institutionnel_ms": 10,
+    "kill_criteria": [
+      "🔴 Latence totale 94854.6ms > 100ms (budget V9 dépassé)",
+      "⚠️  Latence totale 94854.6ms > 10ms (cible institutionnelle HFT)"
+    ],
+    "verdict": "NO-GO"
+  },
+  "slippage_model": {
+    "n_trades": 336,
+    "spread_mean": 1.802,
+    "spread_median": 1.5,
+    "spread_std": 0.391,
+    "slippage_factor": 0.5,
+    "slippage_estimated_pips": 0.901,
+    "pnl_impact_per_trade_pips": 0.901,
+    "kill_criteria": [],
+    "verdict": "GO"
+  },
+  "order_flow": {
+    "n_signals": 500,
+    "n_buy": 262,
+    "n_sell": 238,
+    "buy_ratio": 0.524,
+    "ofi": 0.048,
+    "vpin": 0.048,
+    "kill_criteria": [],
+    "verdict": "GO"
+  },
+  "fill_rate": {
+    "error": "Aucun signal directionnel sur la fenêtre",
+    "n_dir": 0
+  },
+  "next_step": "HOLD — analysez les résultats mitigés"
+}
