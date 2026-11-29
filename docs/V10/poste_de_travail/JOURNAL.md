@@ -60,3 +60,6 @@ Circuit partagé documenté pour ZCode, Gemini et Codex. Prochaine action : ouvr
 **Recette.** Simulation/Paper [x] · Capture live [ ] · Broker [ ]. Aucun deploiement ni ordre reel. Ce soir : ReplayOnInit=false ; Cortex observe_only=True.
 **Perimetre.** scripts/v10_init_dbs.py contient un correctif additionnel _migrate_ticks necessaire aux nouveaux tests ; inclusion autorisee par Son avec les preuves du commit 62a540d. Le commit anterieur 62a540d porte les preuves de preouverture hors liste produit.
 **Prochain geste.** Apres resolution du perimetre, commit cible, integration main, publication par scripts/v10_git_push.ps1 et comparaison HEAD/origin/main ; ensuite recette live a l'ouverture.
+
+## 2026-11-29T17:09:17Z — Correctif monitor v11
+Correctif du busy-wait 100% CPU dans scripts/v10_monitor.py : recv_multipart() attend RCVTIMEO=1000 ; bloc duplique supprime. Validation ciblee : 23 passed (tests/test_v10_monitor_v11.py, PYTHONUTF8=1). Aucun ordre broker ni recette d'ouverture.
