@@ -1,0 +1,9 @@
+[2026-11-29T15:16:23.682+00:00] START: {'python': '3.14.5 (tags/v3.14.5:5607950, May 10 2026, 10:43:50) [MSC v.1944 64 bit (AMD64)]', 'source': 'C:\\Users\\User\\.codex\\worktrees\\v10-preouverture-zcode\\V10', 'cwd': 'D:\\Projet\\V10\\reports\\preouverture-20261129\\run-01'}
+Traceback (most recent call last):
+  File "D:\Projet\V10\reports\preouverture-20261129\reproduce.py", line 201, in <module>
+    main()
+    ~~~~^^
+  File "D:\Projet\V10\reports\preouverture-20261129\reproduce.py", line 188, in main
+    assert copied == original, rel
+           ^^^^^^^^^^^^^^^^^^
+AssertionError: core/v10/v10_bridge_v11.py

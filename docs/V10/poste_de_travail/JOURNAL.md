@@ -36,3 +36,16 @@ Depot PowerFlow_V10 configure sur origin. Premiere publication sur main depuis l
 ## 29 novembre 2026 — Collaboration
 
 Circuit partagé documenté pour ZCode, Gemini et Codex. Prochaine action : ouvrir le premier lot dans un dossier dédié.
+
+
+## 2026-11-29T15:20:19+00:00 — Codex : recette isolée et lot réservé ZCode
+
+**Objectif.** Pré-ouverture GBPUSD sur Bridge v11, avant gel du 29 novembre à 21:00 UTC / 22:00 Paris. Base origin/main `2f3d2994c1eb4e8ca9453454ca869c3af2fcf3eb`, racine vérifiée D:/Projet/V10. Branche `codex/v10-preouverture-zcode-20261129`, dossier `C:/Users/User/.codex/worktrees/v10-preouverture-zcode/V10`. Le journal de main reste inchangé ; cette réservation est portée par la branche dédiée.
+
+**Preuve.** [Passation et périmètre exact](../preouverture/20261129/PASSATION_ZCODE.md), [console brute UTC](../preouverture/20261129/console-02.txt), [commandes](../preouverture/20261129/COMMANDES.ps1). À 15:16:51 UTC, reproduction réussie sur copies exactes de code et bases vides construites à partir des schémas lus en mode ro. Closed et forming reçus par TCP et publiés ; deux ticks distincts de la même minute s'écrasent : une seule ligne finale. Check ZeroMQ silencieux et sans publisher : True ; main du health check : retour 0, ALL CHECKS PASSED. Harnais final rejoué à 15:19:11 UTC, assertions de reproduction PASS. Ce PASS confirme les défauts, il ne valide pas de correctif. Aucun test de non-régression produit annoncé vert ; aucun changement produit réalisé.
+
+**Décision.** Préparer le lot, sans déployer ni fusionner main. ZCode est autorisé à corriger seulement core/v10/v10_bridge_v11.py, scripts/v10_health_check.py, STATE.md, et créer tests/test_v10_bridge_v11_preopening.py et tests/test_v10_health_check_zmq.py ; compléter ce journal à la livraison. Le dossier de preuves reste la référence. Aucun travail ZCode lancé par cette session.
+
+**Limites.** Prix à zéro en base et payloads closed/forming sérialisés en chaînes constatés dans cette recette, hors correctif borné. Cortex, MT4 et exécution broker non démarrés ; V9_EXECUTION_ENABLED=0. Les empreintes R9 de référence sont consignées avec les conventions LF/CRLF et SHA-1 Git / SHA-256 du texte HEAD. STATE reste à corriger sur cette branche par ZCode. Les anciennes métriques de suite complète ne constituent pas une validation de ce lot. DECISIONS_LOG.md au chemin historique est absent ; ce journal porte la passation conformément aux méthodes actuelles.
+
+**Prochain geste.** ZCode implémente les deux corrections et les références/empreintes STATE, retourne le diff limité et les tests verts. Codex revoit avant intégration. Une validation réelle MT4 → Bridge → consommateur reste nécessaire après correction ; aucun ordre broker n'a été exécuté par cette recette.

@@ -1,0 +1,7 @@
+{
+  "head_commit": "2f3d2994c1eb4e8ca9453454ca869c3af2fcf3eb",
+  "head_text_sha256": "5d4c35901f48e6556a4ea880b7c89383c93a0869ff555d28846f04d72a6dde4c",
+  "head_text_convention": "ASCII commit identifier, no CR/LF",
+  "ea/V10_EA.ex4": "2ffab2884a9b235eb4e4cd07caf3fb27ca54a3a7cb0d304e8bdb88df55dc8f2a",
+  "core/v10/v10_bridge_v11.py": "62cc83e8fcb1757e1ed55bb869a897ffb96ea502078e30aced7333ca8882a74a"
+}
