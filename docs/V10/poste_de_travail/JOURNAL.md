@@ -28,3 +28,7 @@
 - **Trace locale de cette exécution.** `reports/passations/pytest-20261129-reprise.txt`. Le résultat concerne la copie de travail incluant les changements ZCode.
 - **Contrôle des outils de session.** Un dépôt témoin a servi à vérifier la lecture seule si la base manque, le filtrage GBPUSD, un lancement depuis un autre dossier et la restitution octet pour octet d’une modification et d’un ajout avec une suppression consignée.
 - **Compétences.** Les trois procédures de reprise, Git et comité sont accessibles à tout agent par AGENTS.md. L’installation personnelle dans l’application GPT reste en attente, son service étant inaccessible depuis la session.
+
+## Connexion GitHub privee — 29 novembre 2026
+Depot PowerFlow_V10 configure sur origin. Premiere publication sur main depuis le code courant, avec historique anterieur conserve localement sur archive/pre-github-20261129. Bases, fichiers runtime et configuration privee exclus. GPT est mandate pour les commits cibles et les publications apres verification. scripts/v10_git_push.ps1 publie la branche courante et compare le commit distant. Ce fonctionnement intervient pendant les sessions, sans tache horaire autonome. Les bases necessitent une sauvegarde distincte.
+
