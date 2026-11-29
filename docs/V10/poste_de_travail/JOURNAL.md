@@ -67,3 +67,7 @@ Correctif du busy-wait 100% CPU dans scripts/v10_monitor.py : recv_multipart() a
 ## 2026-11-29T22:03:00Z — Lot CPU/IO Bridge v11 et Cortex Live
 
 Flush SQLite 1000 ms ; `disk_queue_enabled=False` ; commit seulement si `_dirty` (forcé à l'arrêt) ; Cortex ZMQ en réception passive. Tests ciblés : 29 passed. SHA-256 Bridge : 7b03b850dc945f20e6c9532566ce4c8976df2fcd903063b8af644f569bc86304. Prochain geste : recette de capture live en lecture seule.
+
+## 2026-11-29T22:14:26Z — Recette témoin live GBPUSD
+
+Capture live [x] | Simulation/Paper [ ] | Execution Broker [ ]. Health check `--require-live` : code 0, ALL CHECKS PASSED ; Bridge TCP ouvert. SQLite en mode `ro` : `closed_m1` GBPUSD `(1795997460, 1.30987, 1.3101, 1.30987, 1.31006, 65.3368, 6.367, 80.2525, 26.540682310532144)` ; `closed_m5` `(1795997100, 1.31004)` ; `forming_m1` `(1795997520, 1.3101, 1.3101, 1.31005, 1.31005)`. Deux ticks distincts après le seuil : `(1795990368131, 1.3101, 1.31116, 1.31063, 106, 59.7408)` et `(1795990287635, 1.30987, 1.31138, 1.31062, 151, 65.1247)`, horodatages monotones en ordre décroissant. Log `[CORTEX_RX]` : `closed.m1 bar_time=1795997460 close=1.31006` et `closed.m5 bar_time=1795997100 close=1.31004`, concordants avec SQLite. `bar_time` est en heure serveur broker GMT+2, soit +7200 s par rapport à UTC ; les retards négatifs du health check M1/M5 viennent de cet écart. Verdict : GO capture live ; aucune exécution broker.
