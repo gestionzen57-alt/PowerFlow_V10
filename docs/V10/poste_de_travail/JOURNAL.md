@@ -49,3 +49,14 @@ Circuit partagé documenté pour ZCode, Gemini et Codex. Prochaine action : ouvr
 **Limites.** Prix à zéro en base et payloads closed/forming sérialisés en chaînes constatés dans cette recette, hors correctif borné. Cortex, MT4 et exécution broker non démarrés ; V9_EXECUTION_ENABLED=0. Les empreintes R9 de référence sont consignées avec les conventions LF/CRLF et SHA-1 Git / SHA-256 du texte HEAD. STATE reste à corriger sur cette branche par ZCode. Les anciennes métriques de suite complète ne constituent pas une validation de ce lot. DECISIONS_LOG.md au chemin historique est absent ; ce journal porte la passation conformément aux méthodes actuelles.
 
 **Prochain geste.** ZCode implémente les deux corrections et les références/empreintes STATE, retourne le diff limité et les tests verts. Codex revoit avant intégration. Une validation réelle MT4 → Bridge → consommateur reste nécessaire après correction ; aucun ordre broker n'a été exécuté par cette recette.
+
+
+## 2026-11-29T15:53:00Z — Codex : revue finale pre-ouverture
+
+**Objectif.** Revoir le lot ZCode, verifier R10 et IDENTITE TF, tester avant integration main.
+**Corrections.** Cortex : anciennes references latest_forces remplacees par un acces TF explicite ; historiques et regimes separes ; garde observe_only aux entrees decision/paper. Deux tests ajoutes : chemin _process_message (forming/closed/ticks et doublons), separation H1/M1 sans decision ni paper.
+**Preuve.** Tests cibles : 21 passed en 5.86 s. Suite isolee : 1266 passed, 161 skipped, 5 warnings en 20.57 s ; MetaTrader5=None, V9_EXECUTION_ENABLED=0, TMP=TEMP=D:/v10tmp. 161 tests ignores : 160 faute de v9_forces.db dans le worktree et 1 faute du module ib_insync. R10 inchange.
+**R9.** ea/V10_EA.ex4 : 2ffab2884a9b235eb4e4cd07caf3fb27ca54a3a7cb0d304e8bdb88df55dc8f2a (empreinte fournie). core/v10/v10_bridge_v11.py : 80413a930df5ec8ecde0dc26ad1d998188bd09c3d23fcc6f1f0f9ea6ffc473df (octets LF apres patch). HEAD final se resout par git rev-parse HEAD apres publication ; auto-reference SHA litterale impossible dans son propre commit.
+**Recette.** Simulation/Paper [x] · Capture live [ ] · Broker [ ]. Aucun deploiement ni ordre reel. Ce soir : ReplayOnInit=false ; Cortex observe_only=True.
+**Perimetre.** scripts/v10_init_dbs.py contient un correctif additionnel _migrate_ticks necessaire aux nouveaux tests ; inclusion autorisee par Son avec les preuves du commit 62a540d. Le commit anterieur 62a540d porte les preuves de preouverture hors liste produit.
+**Prochain geste.** Apres resolution du perimetre, commit cible, integration main, publication par scripts/v10_git_push.ps1 et comparaison HEAD/origin/main ; ensuite recette live a l'ouverture.

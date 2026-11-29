@@ -86,7 +86,7 @@ class BridgeConfig:
     stats_interval_sec: int = 60
 
     # v1.1: Shared memory ring buffer
-    shm_enabled: bool = True
+    shm_enabled: bool = False
     shm_size_mb: int = 64
     shm_name: str = "v10_bridge_shm"
 
@@ -484,31 +484,49 @@ class DBManager:
             else:
                 self.conn_ticks = conn
 
-    def write_forming(self, tf: str, snapshot: ForcesSnapshot):
+    def write_forming(self, tf: str, snapshot: ForcesSnapshot, bar: Bar, symbol: str = "GBPUSD"):
         table = f"forming_{tf}"
         forces = snapshot.forces
         ref_force = next(iter(forces.values())) if forces else None
 
+        bar_close_time = bar.bar_close_time if bar.bar_close_time else snapshot.bar_time + self._get_tf_seconds(tf)
+
         vals = {
-            "symbol": "GBPUSD",
+            "symbol": symbol,
             "bar_time": snapshot.bar_time,
-            "bar_close_time": snapshot.bar_time + self._get_tf_seconds(tf),
-            "bar_time_broker": snapshot.bar_time,
-            "broker_tz": "UTC+3",
-            "dst_active": 1,
+            "bar_close_time": bar_close_time,
+            "bar_time_broker": bar.bar_time_broker,
+            "broker_tz": bar.broker_tz,
+            "dst_active": 1 if bar.dst_active else 0,
             "is_forming": 1,
-            "open": 0.0, "high": 0.0, "low": 0.0, "close": 0.0,
-            "tick_volume": 0, "spread_points": 0,
+            "open": bar.open,
+            "high": bar.high,
+            "low": bar.low,
+            "close": bar.close,
+            "tick_volume": bar.tick_volume,
+            "spread_points": bar.spread_points,
         }
 
+        force_values = []
         for ccy in CURRENCIES:
             f = forces.get(ccy)
-            vals[f"f_{ccy}"] = f.value if f else 50.0
+            val = f.value if f else 50.0
+            vals[f"f_{ccy}"] = val
+            force_values.append(val)
+
+        # Calculate fatman_gap and fatman_sigma from 8 force values
+        if len(force_values) >= 8:
+            fatman_gap = max(force_values) - min(force_values)
+            import statistics
+            fatman_sigma = statistics.pstdev(force_values)
+        else:
+            fatman_gap = 0.0
+            fatman_sigma = 0.0
 
         if ref_force:
             vals.update({
-                "fatman_gap": ref_force.raw_force,
-                "fatman_sigma": 0.0,
+                "fatman_gap": fatman_gap,
+                "fatman_sigma": fatman_sigma,
                 "fatman_regime": ref_force.regime,
                 "context_score": ref_force.context_score,
                 "signal_id": ref_force.signal_id,
@@ -535,31 +553,49 @@ class DBManager:
         tf_map = {"m1": 60, "m5": 300, "m15": 900, "m30": 1800, "h1": 3600, "h4": 14400, "d1": 86400, "w1": 604800}
         return tf_map.get(tf, 900)
 
-    def write_closed(self, tf: str, snapshot: ForcesSnapshot):
+    def write_closed(self, tf: str, snapshot: ForcesSnapshot, bar: Bar, symbol: str = "GBPUSD"):
         table = f"closed_{tf}"
         forces = snapshot.forces
         ref_force = next(iter(forces.values())) if forces else None
 
+        bar_close_time = bar.bar_close_time if bar.bar_close_time else snapshot.bar_time + self._get_tf_seconds(tf)
+
         vals = {
-            "symbol": "GBPUSD",
+            "symbol": symbol,
             "bar_time": snapshot.bar_time,
-            "bar_close_time": snapshot.bar_time + self._get_tf_seconds(tf),
-            "bar_time_broker": snapshot.bar_time,
-            "broker_tz": "UTC+3",
-            "dst_active": 1,
+            "bar_close_time": bar_close_time,
+            "bar_time_broker": bar.bar_time_broker,
+            "broker_tz": bar.broker_tz,
+            "dst_active": 1 if bar.dst_active else 0,
             "is_forming": 0,
-            "open": 0.0, "high": 0.0, "low": 0.0, "close": 0.0,
-            "tick_volume": 0, "spread_points": 0,
+            "open": bar.open,
+            "high": bar.high,
+            "low": bar.low,
+            "close": bar.close,
+            "tick_volume": bar.tick_volume,
+            "spread_points": bar.spread_points,
         }
 
+        force_values = []
         for ccy in CURRENCIES:
             f = forces.get(ccy)
-            vals[f"f_{ccy}"] = f.value if f else 50.0
+            val = f.value if f else 50.0
+            vals[f"f_{ccy}"] = val
+            force_values.append(val)
+
+        # Calculate fatman_gap and fatman_sigma from 8 force values
+        if len(force_values) >= 8:
+            fatman_gap = max(force_values) - min(force_values)
+            import statistics
+            fatman_sigma = statistics.pstdev(force_values)
+        else:
+            fatman_gap = 0.0
+            fatman_sigma = 0.0
 
         if ref_force:
             vals.update({
-                "fatman_gap": ref_force.raw_force,
-                "fatman_sigma": 0.0,
+                "fatman_gap": fatman_gap,
+                "fatman_sigma": fatman_sigma,
                 "fatman_regime": ref_force.regime,
                 "context_score": ref_force.context_score,
                 "signal_id": ref_force.signal_id,
@@ -577,7 +613,7 @@ class DBManager:
 
         cols = ", ".join(vals.keys())
         placeholders = ", ".join(["?"] * len(vals))
-        sql = f"INSERT INTO {table} ({cols}) VALUES ({placeholders})"
+        sql = f"INSERT INTO {table} ({cols}) VALUES ({placeholders}) ON CONFLICT(symbol, bar_time) DO NOTHING"
         self.conn_closed.execute(sql, list(vals.values()))
 
     def write_tick(self, tick_data: dict):
@@ -668,7 +704,11 @@ class EAMessageParser:
         is_closed = msg.get("is_closed_bar", False)
         if isinstance(is_closed, bool):
             return not is_closed or msg.get("shift", 1) == 0
-        return is_closed.lower() == "false" or msg.get("shift", 1) == 0
+        if isinstance(is_closed, int):
+            return is_closed == 0 or msg.get("shift", 1) == 0
+        if isinstance(is_closed, str):
+            return is_closed.lower() == "false" or msg.get("shift", 1) == 0
+        return False
 
     @staticmethod
     def get_timeframe(msg: dict) -> str:
@@ -734,6 +774,7 @@ class V10BridgeV11:
         # Rate-limiting for EA connection logs (avoid spam when EA reconnects rapidly)
         self._ea_connect_log: Dict[str, float] = {}
         self._ea_disconnect_log: Dict[str, float] = {}
+        self._last_tick_ms: int = 0
         self.pending_writes = []
         self.last_flush = time.time()
         self.last_stats = time.time()
@@ -875,32 +916,58 @@ class V10BridgeV11:
         snapshot = fatman_engine.process_sdi_forces(bar, sdi_forces)
         snapshot.capture_latency_ms = int((time.perf_counter() - start_time) * 1000)
 
-        if is_forming:
-            self.db.write_forming(tf, snapshot)
-            self.stats["forming_written"] += 1
-            await self._zmq_publish(f"forming.{tf}", snapshot)
-            if self.metrics.enabled:
-                self.metrics.record_message_published(f"forming.{tf}")
-        else:
-            self.db.write_closed(tf, snapshot)
-            self.stats["closed_written"] += 1
-            await self._zmq_publish(f"closed.{tf}", snapshot)
-            if self.metrics.enabled:
-                self.metrics.record_message_published(f"closed.{tf}")
+        # Get mode from message
+        mode = msg.get("mode", "forming" if is_forming else "closed")
+        symbol = msg.get("symbol", "GBPUSD")
 
-        if tf == "m1" and is_forming:
-            tick_data = self._build_tick_data(bar, sdi_forces, snapshot)
+        # Build stats key: symbol:tf:mode
+        stats_key = f"{symbol}:{tf}:{mode}"
+        self.stats["last_ea_seen"][stats_key] = time.time()
+
+        # Build JSON-serializable payload for ZMQ
+        ref_force = next(iter(snapshot.forces.values())) if snapshot.forces else None
+        payload = self._snapshot_to_dict(snapshot)
+        payload.update({
+            "symbol": symbol,
+            "timeframe": tf,
+            "open": bar.open,
+            "high": bar.high,
+            "low": bar.low,
+            "close": bar.close,
+            "spread_points": bar.spread_points,
+            "tick_volume": bar.tick_volume,
+            "regime": ref_force.regime if ref_force else "UNKNOWN",
+            "regime_prob": ref_force.regime_prob if ref_force else 0.25,
+        })
+
+        if mode == "tick_velocity":
+            # Only write tick, don't overwrite forming_m1
+            tick_data = self._build_tick_data(msg, bar, sdi_forces, snapshot)
             self.db.write_tick(tick_data)
             self.stats["ticks_written"] += 1
             await self._zmq_publish("ticks.m1", tick_data)
             if self.metrics.enabled:
                 self.metrics.record_message_published("ticks.m1")
+        elif is_forming:
+            self.db.write_forming(tf, snapshot, bar, symbol)
+            self.stats["forming_written"] += 1
+            await self._zmq_publish(f"forming.{tf}", payload)
+            if self.metrics.enabled:
+                self.metrics.record_message_published(f"forming.{tf}")
+        else:
+            self.db.write_closed(tf, snapshot, bar, symbol)
+            self.stats["closed_written"] += 1
+            await self._zmq_publish(f"closed.{tf}", payload)
+            if self.metrics.enabled:
+                self.metrics.record_message_published(f"closed.{tf}")
 
         # Write to disk queue (MessagePack)
         queue_item = {
             "tf": tf,
             "is_forming": is_forming,
-            "snapshot": self._snapshot_to_dict(snapshot),
+            "mode": mode,
+            "symbol": symbol,
+            "snapshot": payload,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         self.queue.push(queue_item)
@@ -916,17 +983,31 @@ class V10BridgeV11:
             except Exception as e:
                 logging.warning(f"SHM write failed: {e}")
 
-    def _build_tick_data(self, bar: Bar, sdi_forces: Dict, snapshot: ForcesSnapshot) -> dict:
+    def _build_tick_data(self, msg: dict, bar: Bar, sdi_forces: Dict, snapshot: ForcesSnapshot) -> dict:
         forces = snapshot.forces
+
+        # Use monotonic tick timestamp to avoid collisions within same second
+        now_ms = int(time.time() * 1000)
+        tick_ms = max(now_ms, self._last_tick_ms + 1)
+        self._last_tick_ms = tick_ms
+
+        bid = float(msg.get("bid", bar.close))
+        ask = float(msg.get("ask", bar.close))
+        mid = float(msg.get("mid", (bid + ask) / 2.0 if bid and ask else bar.close))
+        nb_ticks_window = int(msg.get("nb_ticks_fenetre", 0))
+
         return {
-            "tick_time_ms": bar.bar_time * 1000,
-            "bid": 0.0, "ask": 0.0, "mid": 0.0,
+            "tick_time_ms": tick_ms,
+            "bid": bid,
+            "ask": ask,
+            "mid": mid,
             "spread_points": bar.spread_points,
             **{f"f_{ccy}": forces.get(ccy, CurrencyForce(currency=ccy, value=50, velocity=0, raw_force=0,
                 ema_fast=0, ema_slow=0, atr=0, warmup_ok=False, warmup_pct=0)).value for ccy in CURRENCIES},
-            **{f"v_{ccy}": forces.get(ccy, CurrencyForce(currency=ccy, value=50, velocity=0, raw_force=0,
-                ema_fast=0, ema_slow=0, atr=0, warmup_ok=False, warmup_pct=0)).velocity for ccy in CURRENCIES},
-            "nb_ticks_window": 0,
+            **{f"v_{ccy}": float(msg.get(f"vitesse_tick_{ccy}",
+                forces.get(ccy, CurrencyForce(currency=ccy, value=50, velocity=0, raw_force=0,
+                    ema_fast=0, ema_slow=0, atr=0, warmup_ok=False, warmup_pct=0)).velocity)) for ccy in CURRENCIES},
+            "nb_ticks_window": nb_ticks_window,
             "fatman_version": FATMAN_VERSION,
         }
 

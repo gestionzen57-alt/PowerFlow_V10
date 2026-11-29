@@ -106,6 +106,9 @@ class CortexConfig:
     # Logging
     log_level: str = "INFO"
 
+    # Observe only mode (no decisions, no paper trades, no fictitious price)
+    observe_only: bool = True
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # CHAIN-OF-THOUGHT STRUCTURED LOGGING (R5)
@@ -544,11 +547,11 @@ class CortexLive:
         # CoT Logger
         self.cot_logger = CoTLogger(config.cot_log_path, config.embedding_model) if config.cot_enabled else None
 
-        # State
-        self.latest_forces: Dict[str, CurrencyForce] = {}
-        self.latest_regime = "UNKNOWN"
-        self.latest_regime_prob = 0.25
-        self.force_history: Dict[str, List[float]] = defaultdict(lambda: deque(maxlen=100))
+        # State - per-TF forces to respect TF identity
+        self.latest_forces_by_tf: Dict[str, Dict[str, CurrencyForce]] = defaultdict(dict)
+        self.latest_regime_by_tf = {}
+        self.latest_regime_prob_by_tf = {}
+        self.force_history_by_tf = defaultdict(lambda: defaultdict(lambda: deque(maxlen=100)))
         self.pending_decisions: Dict[str, asyncio.Task] = {}
 
         # Stats
@@ -572,10 +575,11 @@ class CortexLive:
         logging.info(f"Cortex Live started, subscribing to {self.config.zmq_sub_addr}")
         logging.info(f"Strategies: {list(self.strategies.keys())}")
         logging.info(f"Risk: DD {self.config.max_drawdown_pct}%, Pos {self.config.max_position_pct}%, Lev {self.config.max_leverage}x")
+        logging.info(f"Observe-only mode: {self.config.observe_only}")
 
         while self.running:
             try:
-                topic, msg = self.zmq_sub.recv_multipart(flags=zmq.NOBLOCK)
+                topic, msg = await self.zmq_sub.recv_multipart(flags=zmq.NOBLOCK)
                 await self._process_message(topic.decode(), msg)
             except zmq.Again:
                 await asyncio.sleep(0.01)
@@ -595,8 +599,10 @@ class CortexLive:
             regime = data.get("regime", "UNKNOWN")
             regime_prob = data.get("regime_prob", 0.25) if "regime_prob" in data else 0.25
             bar_time = data.get("bar_time", 0)
+            symbol = data.get("symbol", "GBPUSD")
+            close = data.get("close", 0.0)
 
-            # Update state
+            # Update state - per TF to respect TF identity (don't overwrite H1/H4 with M1)
             for ccy, f_data in forces.items():
                 if isinstance(f_data, dict):
                     force = CurrencyForce(
@@ -621,14 +627,18 @@ class CortexLive:
                 else:
                     force = CurrencyForce(ccy, f_data, 0, 0, 0, 0, 0, False, 0)
 
-                self.latest_forces[ccy] = force
-                self.force_history[ccy].append(force.value)
+                self.latest_forces_by_tf[tf][ccy] = force
+                self.force_history_by_tf[tf][ccy].append(force.value)
 
-            self.latest_regime = regime
-            self.latest_regime_prob = regime_prob
+            self.latest_regime_by_tf[tf] = regime
+            self.latest_regime_prob_by_tf[tf] = regime_prob
 
-            # Make decision on closed bars (not forming)
-            if topic.startswith("closed.") and self._should_decide(tf):
+            # Log received closed bar explicitly
+            if topic.startswith("closed."):
+                logging.info(f"[CORTEX_RX] topic={topic} symbol={symbol} bar_time={bar_time} close={close}")
+
+            # Make decision on closed bars (not forming) - but only if not observe_only
+            if topic.startswith("closed.") and self._should_decide(tf) and not self.config.observe_only:
                 await self._make_decision(tf, bar_time)
 
         elif topic == "ticks.m1":
@@ -642,6 +652,12 @@ class CortexLive:
 
     async def _make_decision(self, tf: str, bar_time: int):
         """Core decision logic with CoT logging."""
+        if self.config.observe_only:
+            return
+        latest_forces = self.latest_forces_by_tf[tf]
+        latest_regime = self.latest_regime_by_tf.get(tf, "UNKNOWN")
+        latest_regime_prob = self.latest_regime_prob_by_tf.get(tf, 0.25)
+        force_history = self.force_history_by_tf[tf]
         trade_id = f"{tf}_{bar_time}_{uuid.uuid4().hex[:8]}"
         pair = "GBPUSD"
 
@@ -656,16 +672,16 @@ class CortexLive:
         for name, strategy in self.strategies.items():
             if name == "smc_bos":
                 signal = strategy.analyze(
-                    self.latest_forces, self.latest_regime, self.latest_regime_prob,
-                    bar_time, dict(self.force_history)
+                    latest_forces, latest_regime, latest_regime_prob,
+                    bar_time, dict(force_history)
                 )
             elif name == "regime_overlap":
                 signal = strategy.analyze(
-                    self.latest_forces, self.latest_regime, self.latest_regime_prob, bar_time
+                    latest_forces, latest_regime, latest_regime_prob, bar_time
                 )
             else:
                 signal = strategy.analyze(
-                    self.latest_forces, self.latest_regime, self.latest_regime_prob, bar_time
+                    latest_forces, latest_regime, latest_regime_prob, bar_time
                 )
             strategy_signals[name] = signal
 
@@ -723,7 +739,7 @@ class CortexLive:
             return
 
         # SL/TP (ATR-based)
-        atr = self.latest_forces.get("gbp", CurrencyForce("gbp", 50, 0, 0, 0, 0, 0, False, 0)).atr
+        atr = latest_forces.get("gbp", CurrencyForce("gbp", 50, 0, 0, 0, 0, 0, False, 0)).atr
         sl_pips = max(15, atr * 1.5 * 10000) if atr > 0 else 20
         tp_pips = sl_pips * 2.0  # 2:1 R:R
 
@@ -734,16 +750,16 @@ class CortexLive:
                 trade_id=trade_id,
                 pair=pair,
                 timeframe=tf,
-                structure=f"Regime: {self.latest_regime} ({self.latest_regime_prob:.2f}), "
-                          f"GBP force: {self.latest_forces.get('gbp', CurrencyForce('gbp', 50,0,0,0,0,0,False,0)).value:.1f}, "
-                          f"USD force: {self.latest_forces.get('usd', CurrencyForce('usd', 50,0,0,0,0,0,False,0)).value:.1f}",
+                structure=f"Regime: {latest_regime} ({latest_regime_prob:.2f}), "
+                          f"GBP force: {latest_forces.get('gbp', CurrencyForce('gbp', 50,0,0,0,0,0,False,0)).value:.1f}, "
+                          f"USD force: {latest_forces.get('usd', CurrencyForce('usd', 50,0,0,0,0,0,False,0)).value:.1f}",
                 context=f"TF: {tf}, Kill zones: {datetime.fromtimestamp(bar_time, tz=timezone.utc).hour}h UTC",
-                force_snapshot={ccy: f.value for ccy, f in self.latest_forces.items()},
+                force_snapshot={ccy: f.value for ccy, f in latest_forces.items()},
                 analysis=f"Buy score: {buy_score:.3f}, Sell score: {sell_score:.3f}, "
                         f"Bayesian factor: {avg_bayesian:.3f}",
                 strategy_signals={s.name: s.confidence for s in strategy_signals.values()},
-                regime=self.latest_regime,
-                regime_prob=self.latest_regime_prob,
+                regime=latest_regime,
+                regime_prob=latest_regime_prob,
                 action=action,
                 justification=f"Ensemble decision: {action} with confidence {confidence:.3f}. "
                              f"Strategy contributions: {buy_score:.3f} buy / {sell_score:.3f} sell",
@@ -754,7 +770,7 @@ class CortexLive:
                 risk_pct=lots * 100000 / risk_status.equity * 100,
                 expected_r=tp_pips / sl_pips,
                 expected_outcome=f"Expect {action} to reach TP ({tp_pips:.0f} pips) before SL ({sl_pips:.0f} pips)",
-                learning_notes=f"Regime={self.latest_regime}, Delta forces={abs(self.latest_forces.get('gbp', CurrencyForce('gbp',50,0,0,0,0,0,False,0)).value - self.latest_forces.get('usd', CurrencyForce('usd',50,0,0,0,0,0,False,0)).value):.1f}",
+                learning_notes=f"Regime={latest_regime}, Delta forces={abs(latest_forces.get('gbp', CurrencyForce('gbp',50,0,0,0,0,0,False,0)).value - latest_forces.get('usd', CurrencyForce('usd',50,0,0,0,0,0,False,0)).value):.1f}",
                 fatman_version=FATMAN_VERSION,
             )
             self.cot_logger.log(cot)
@@ -773,12 +789,14 @@ class CortexLive:
                             lots: float, sl_pips: float, tp_pips: float, bar_time: int,
                             confidence: float, strategy_signals: Dict[str, StrategySignal]):
         """Record paper trade hypothesis in ledger."""
+        if self.config.observe_only:
+            return
         # Current price (approximate from forces - would use actual close)
         entry_price = 1.3000  # Placeholder
 
         context = {
-            "regime": self.latest_regime,
-            "regime_prob": self.latest_regime_prob,
+            "regime": self.latest_regime_by_tf.get(tf, "UNKNOWN"),
+            "regime_prob": self.latest_regime_prob_by_tf.get(tf, 0.25),
             "strategy_signals": {s.name: s.metadata for s in strategy_signals.values()},
             "confidence": confidence,
             "bayesian_factors": {s.name: self.bayesian.get_recalibration_factor(pair, tf, s.name)

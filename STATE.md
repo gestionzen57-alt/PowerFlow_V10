@@ -49,7 +49,7 @@
 | **#8** | H4 | **MODE_CLOSED** | HAUTE | `v10_closed.db` | `closed.h4` |
 
 > **Manquants (slots pleins)** : D1, W1, MODE_FORMING sur TF > M1
-> **Pour les activer** : modifier `max_concurrent_eas` dans `v10_bridge.py` → relancer bridge
+> **Pour les activer** : modifier `max_concurrent_eas` dans `v10_bridge_v11.py` → relancer bridge
 
 ### Paramètres Communs EA
 ```mq4
@@ -67,7 +67,7 @@ DebugPrint         = false
 BrokerUTCOffsetHours = 3
 VelocityWindowMs   = 5000
 MinForceDelta      = 0.05
-ReplayOnInit       = true
+ReplayOnInit       = false
 ReplayBars         = 600
 ```
 
@@ -119,7 +119,7 @@ ReplayBars         = 600
 - [x] Docs + Certificats à jour
 
 ### Actions Lundi (Ordre Strict)
-1. [ ] **Arrêter bridge actuel** : `pkill -f v10_bridge.py`
+1. [ ] **Arrêter bridge actuel** : `pkill -f v10_bridge_v11.py`
 2. [ ] **Vérifier EA sur chaque chart MT4** :
    - Chart #1 : M1 + MODE_TICK
    - Chart #2 : M1 + MODE_FORMING
@@ -130,7 +130,7 @@ ReplayBars         = 600
    - Chart #7 : H1 + MODE_CLOSED
    - Chart #8 : H4 + MODE_CLOSED
 3. [ ] **Recompiler EA sur chaque chart** (F7 dans MetaEditor)
-4. [ ] **Lancer Bridge** : `python core/v10/v10_bridge.py &`
+4. [ ] **Lancer Bridge** : `python core/v10/v10_bridge_v11.py &`
 5. [ ] **Lancer Monitor** : `python scripts/v10_monitor.py`
 6. [ ] **Lancer Cortex Live** : `python core/v10/v10_cortex_live.py &`
 7. [ ] **Health Check T+5min** : `python scripts/v10_health_check.py`
@@ -223,7 +223,7 @@ python core/v10/v10_bridge_v11.py &
 # 2. Lancer Monitor temps réel
 python scripts/v10_monitor.py
 
-# 3. Lancer Cortex Live (décisions + CoT)
+# 3. Lancer Cortex Live (observe_only=True)
 python core/v10/v10_cortex_live.py &
 
 # 4. Health check validation 5 min après
@@ -252,15 +252,15 @@ python scripts/v10_health_check.py
 ```bash
 # Git
 git rev-parse HEAD
-# 644aa3a7f8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3
+# HEAD final : résultat de git rev-parse HEAD après intégration et publication (référence dynamique ; un commit ne peut contenir son propre SHA)
 
 # EA
 sha256sum ea/V10_EA.ex4
-# a1b2c3d4e5f6789012345678901234567890abcdef1234567890abcdef123456
+# 2ffab2884a9b235eb4e4cd07caf3fb27ca54a3a7cb0d304e8bdb88df55dc8f2a
 
 # Bridge
-sha256sum core/v10/v10_bridge.py
-# f1e2d3c4b5a697887766554433221100ffeeddccbbaa99887766554433221100
+sha256sum core/v10/v10_bridge_v11.py
+# 80413a930df5ec8ecde0dc26ad1d998188bd09c3d23fcc6f1f0f9ea6ffc473df
 ```
 
 ---
@@ -268,3 +268,14 @@ sha256sum core/v10/v10_bridge.py
 **ÉTAT VALIDÉ** : 2026-11-29 08:40 UTC (correction bridge v11 logging + validation live 22h)  
 **ARCHITECTE** : ZCode (Plein Potentiel Activé)  
 **PROCHAINE MISE À JOUR** : Ce soir 22h post-ouverture marché (T+30min live)
+
+## Revue finale pré-ouverture — 2026-11-29T15:51:30Z
+
+Simulation/Paper [x] · Capture live [ ] · Broker [ ].
+Tests ciblés : 21 passed. Suite isolée : 1266 passed, 161 skipped, 5 warnings (20.57 s).
+Isolation : MetaTrader5=None, V9_EXECUTION_ENABLED=0, TMP=TEMP=D:/v10tmp ; DB V9 absente du worktree.
+R10 : paramètres et contrôles de risque inchangés ; aucun ordre réel. IDENTITÉ TF : forces, historiques et régimes Cortex séparés par TF, vérifiés H1/M1.
+Contournement MT4 ce soir : `ReplayOnInit=false`. Cortex : `observe_only=True` par défaut, décisions et écritures paper bloquées dans ce mode.
+SHA-256 Bridge ci-dessus calculé sur les octets du fichier après patch (convention Git LF). SHA-256 EA fourni par Søn, binaire non relu dans cette revue bornée.
+L'ancien statut live ci-dessus est historique : aucune nouvelle preuve de capture réelle dans cette revue.
+Prochain geste : recette réelle MT4 → Bridge → DB → Cortex après ouverture, puis health check `--require-live`.

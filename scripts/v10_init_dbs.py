@@ -243,6 +243,10 @@ def create_ticks_db(path=None):
     ) WITHOUT ROWID;
     """
     
+    def _migrate_ticks(conn, schema):
+        """Create or migrate ticks template table."""
+        conn.execute(schema.format(table="ticks_m1_template"))
+    
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         _migrate_ticks(conn, tick_schema)

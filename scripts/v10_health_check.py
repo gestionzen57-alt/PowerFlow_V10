@@ -43,8 +43,13 @@ def check_port(host: str, port: int, name: str) -> tuple[bool, str]:
         return False, f"❌ {name}: ERROR - {e}"
 
 
-def check_zmq() -> tuple[bool, str]:
+def check_zmq(require_live: bool = False) -> tuple[bool, str]:
     """Test ZeroMQ connection."""
+    # First check if TCP port is open
+    port_ok, port_msg = check_port(BRIDGE_HOST, ZMQ_PORT, "ZeroMQ TCP")
+    if not port_ok:
+        return False, f"❌ ZeroMQ: CLOSED on {BRIDGE_HOST}:{ZMQ_PORT}"
+
     try:
         import zmq
         ctx = zmq.Context()
@@ -53,14 +58,16 @@ def check_zmq() -> tuple[bool, str]:
         sub.connect(f"tcp://{BRIDGE_HOST}:{ZMQ_PORT}")
         sub.setsockopt(zmq.RCVTIMEO, 3000)
         try:
-            topic, msg = sub.recv_multipart(flags=zmq.NOBLOCK)
+            topic, msg = sub.recv_multipart()  # Let RCVTIMEO=3000 handle timeout
             sub.close()
             ctx.term()
             return True, f"✅ ZeroMQ: CONNECTED | Topic: {topic.decode()}"
         except zmq.Again:
             sub.close()
             ctx.term()
-            return True, "✅ ZeroMQ: CONNECTED | No messages yet (normal if no EAs)"
+            if require_live:
+                return False, "❌ ZeroMQ: PORT OPEN but NO MESSAGES received in 3s (require-live=True)"
+            return True, "⚠️ ZeroMQ: PORT OPEN, NO MESSAGES YET (silence non prouve live)"
         except Exception as e:
             sub.close()
             ctx.term()
@@ -86,19 +93,18 @@ def check_db(db_path: str, db_name: str) -> tuple[bool, str]:
         tables = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
         ).fetchall()
+        table_names = [t[0] for t in tables]
 
         results = [f"✅ {db_name}: {size_mb:.1f} MB | {len(tables)} tables"]
 
-        # Check each timeframe table
-        for tf in TIMEFRAMES:
-            table = f"{db_name.split('.')[0].replace('v10_', '')}_{tf.lower()}"
-            try:
-                count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE symbol=?", (SYMBOL,)).fetchone()[0]
-                last_row = conn.execute(
-                    f"SELECT MAX(bar_time) as max_time FROM {table} WHERE symbol=?", (SYMBOL,)
-                ).fetchone()
+        # Special handling for ticks DB
+        if "ticks" in db_name:
+            # Check ticks_m1_template table
+            if "ticks_m1_template" in table_names:
+                count = conn.execute("SELECT COUNT(*) FROM ticks_m1_template").fetchone()[0]
+                last_row = conn.execute("SELECT MAX(tick_time_ms) as max_time FROM ticks_m1_template").fetchone()
                 if last_row and last_row[0]:
-                    last_ts = int(last_row[0])
+                    last_ts = int(last_row[0]) / 1000.0
                     last_dt = datetime.fromtimestamp(last_ts, tz=timezone.utc).strftime("%H:%M:%S UTC")
                     lag_min = (time.time() - last_ts) / 60
                     if lag_min < 10:
@@ -107,11 +113,43 @@ def check_db(db_path: str, db_name: str) -> tuple[bool, str]:
                         status = "🟡"
                     else:
                         status = "🔴"
-                    results.append(f"    {status} {tf}: {count} bars | last: {last_dt} (lag: {lag_min:.0f} min)")
+                    results.append(f"    {status} ticks_m1_template: {count} ticks | last: {last_dt} (lag: {lag_min:.0f} min)")
                 else:
-                    results.append(f"    ⚪ {tf}: {count} bars | no data")
-            except sqlite3.OperationalError:
-                results.append(f"    ⚪ {tf}: table not found")
+                    results.append(f"    ⚪ ticks_m1_template: {count} ticks | no data")
+            else:
+                results.append(f"    ❌ ticks_m1_template: TABLE NOT FOUND")
+                conn.close()
+                return False, "\n".join(results)
+        else:
+            # Check each timeframe table for forming/closed DBs
+            for tf in TIMEFRAMES:
+                table = f"{db_name.split('.')[0].replace('v10_', '')}_{tf.lower()}"
+                if table not in table_names:
+                    results.append(f"    ❌ {tf}: table not found")
+                    conn.close()
+                    return False, "\n".join(results)
+                try:
+                    count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE symbol=?", (SYMBOL,)).fetchone()[0]
+                    last_row = conn.execute(
+                        f"SELECT MAX(bar_time) as max_time FROM {table} WHERE symbol=?", (SYMBOL,)
+                    ).fetchone()
+                    if last_row and last_row[0]:
+                        last_ts = int(last_row[0])
+                        last_dt = datetime.fromtimestamp(last_ts, tz=timezone.utc).strftime("%H:%M:%S UTC")
+                        lag_min = (time.time() - last_ts) / 60
+                        if lag_min < 10:
+                            status = "🟢"
+                        elif lag_min < 60:
+                            status = "🟡"
+                        else:
+                            status = "🔴"
+                        results.append(f"    {status} {tf}: {count} bars | last: {last_dt} (lag: {lag_min:.0f} min)")
+                    else:
+                        results.append(f"    ⚪ {tf}: {count} bars | no data")
+                except sqlite3.OperationalError:
+                    results.append(f"    ⚪ {tf}: table not found")
+                    conn.close()
+                    return False, "\n".join(results)
 
         conn.close()
         return True, "\n".join(results)
@@ -142,10 +180,16 @@ def check_ea_files() -> tuple[bool, str]:
 def check_bridge_stats() -> str:
     """Try to get bridge stats from log or process."""
     # This is a placeholder - bridge stats are in its log output
-    return "ℹ️  Bridge stats: check bridge terminal output (STATS line every 30s)"
+    return "ℹ️  Bridge stats: check bridge terminal output (STATS line every 60s)"
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="PowerFlow V10 Health Check")
+    parser.add_argument("--require-live", action="store_true",
+                       help="Require live ZeroMQ messages (fail if silent)")
+    args = parser.parse_args()
+
     print("\n" + "=" * 70)
     print("  PowerFlow V10 — HEALTH CHECK")
     print(f"  {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}")
@@ -160,7 +204,7 @@ def main():
     all_ok &= ok
 
     # 2. ZeroMQ
-    ok, msg = check_zmq()
+    ok, msg = check_zmq(require_live=args.require_live)
     print(msg)
     all_ok &= ok
 
