@@ -18,8 +18,8 @@
 
 ## Modèle d'entrée — Rituel Double Aveugle
 
-| Date | Contexte HTF | Lecture de Søn à froid | Digest Forensique (MFE/MAE) | Ce que l'exemple affine |
-|------|--------------|------------------------|------------------------------|--------------------------|
+| Date | Contexte HTF | Lecture de Søn à froid | Digest Forensique (MFE/MAE) | **Coalitions & séparation TF <** | **Vélocité / Ouverture fenêtre** | **TF en avance vs TF menteur** | Ce que l'exemple affine |
+|------|--------------|------------------------|------------------------------|----------------------------------|----------------------------------|--------------------------------|--------------------------|
 
 ---
 

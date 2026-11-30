@@ -118,3 +118,18 @@ Capture live [x] | Simulation/Paper [ ] | Execution Broker [ ]. Health check `--
 **Décision.** Verrouiller les sources EA et Bridge avec le binaire EA recompilé ; `MODE_CLOSED` est limité à un envoi réussi par barre clôturée et `ToISO8601UTC` ne retranche plus l'offset déjà appliqué par les appelants.
 **Preuve.** Racine `D:/Projet/V10`, branche `main` ; EX4 du 30/11/2026 07:50:29 UTC, MQ4 du 30/11/2026 07:49:59 UTC. `CLOSE_WAIT=0` sur :31685 ; `pytest -q tests/test_v10_bridge_v11_preopening.py` : 10 passed ; health check `--require-live` : code 0 avec `PYTHONUTF8=1`. SHA-256 locaux : MQ4 `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c`, EX4 `80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f`, Bridge `81edc0cc516207ec57854c32e23bf378d3c51fefdcd98ea042d53f9eb03fbbb4`.
 **Limite et prochain geste.** Le health check montre encore des barres M1/M5 futures ; vérifier la version EA effectivement chargée dans MT4 et la normalisation UTC des nouvelles barres. Publication ciblée sur main après cette entrée ; révision à relever par `git rev-parse HEAD`.
+
+## 2026-11-30T14:36:00Z (15h36 Paris) — Lot Lexique Grammaire Vivante + Maj Coffre-Fort
+
+**Objectif.** Créer `LEXIQUE_GRAMMAIRE_VIVANTE.md` (8 lentilles issues audit V8/V9 + Søn + Deep Research Fatman/Fatboy) et mettre à jour le coffre-fort (4 fichiers) + traces système.
+
+**Preuve.**
+- Créé : `docs/V10/coffre_fort/LEXIQUE_GRAMMAIRE_VIVANTE.md` (Doctrine probabiliste, IDENTITÉ TF stricte, Moratoire 10 séances Double Aveugle, 8 lentilles, quarantaine V8/V9)
+- Maj `FICHE_MON_EDGE.md` : lien lexique + référence 8 lentilles (statut pistes/vocabulaire vivant)
+- Maj `CARNET_EXEMPLES_LECTURE.md` : modèle entrée Double Aveugle enrichi (3 champs : Coalitions & séparation TF <, Vélocité/Ouverture fenêtre, TF en avance vs TF menteur)
+- Maj `PROTOCOLE_COMPRESSEUR_FORENSIQUE_DB.md` : Prompt Maître Worker Forensique étendu (coalitions USD/JPY/CAD + EUR/GBP, nœud à 3 GBP/EUR/USD, vélocité ouverture, 3 réactions zone HTF)
+- Maj `STATE.md`, `docs/V10/poste_de_travail/JOURNAL.md`, `docs/V10/DOCUMENT_STATUS.md` : trace 30/11 baseline `eabf0760`, audit V8/V9 + création lexique + Google Doc miroir
+
+**Décision.** Coffre-fort documentaire complet. Architecture Miroir 2 étages + Projecteur 3 Optiques + Lexique 8 lentilles = triptyque opératoire verrouillé.
+
+**Prochaine action.** Déploiement Lundi 08:00 UTC — 3 terminaux MT4, Bridge v11, Cortex observe_only, Health check T+5min. Alimenter Carnet sur 10+ séances Double Aveugle avant toute promotion en règle codifiée.

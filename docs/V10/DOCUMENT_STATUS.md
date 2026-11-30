@@ -1,6 +1,6 @@
 # V10 DOCUMENT STATUS — Hiérarchie de vérité
 
-**Dernière MAJ :** 2026-11-29 10:15 UTC — ZCode (Bridge v11 corrigé, Live 22h ready)
+**Dernière MAJ :** 2026-11-30 14:36 UTC — ZCode (Lexique Grammaire Vivante 8 lentilles + Maj Coffre-Fort complet)
 
 ---
 
@@ -26,6 +26,7 @@
 | `docs/V10/coffre_fort/FICHE_MON_EDGE.md` | Edge SDI TCSWL 600+ — hypothèses contextuelles | Chaque séance |
 | `docs/V10/coffre_fort/PROTOCOLE_REPLAY_4TF_WORKER.md` | **Projecteur 3 Optiques** + Worker Visuel #2 + Worker Forensique | Chaque release |
 | `docs/V10/coffre_fort/CARNET_EXEMPLES_LECTURE.md` | **Journal vivant** d'exemples rapportés à vérifier (Rituel Double Aveugle) | Chaque séance |
+| `docs/V10/coffre_fort/LEXIQUE_GRAMMAIRE_VIVANTE.md` | **Lexique 8 lentilles** + quarantaine V8/V9 — doctrine probabiliste | Jalon |
 | `docs/V10/coffre_fort/PROTOCOLE_COMPRESSEUR_FORENSIQUE_DB.md` | **Architecture Miroir 2 étages** Worker Forensique → Tour Contrôle | Architecture |
 
 ---

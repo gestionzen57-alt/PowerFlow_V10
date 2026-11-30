@@ -117,6 +117,10 @@ FIN DIGEST
 - "Croisements M15 contredits par EUR-GBP ≠ 0 séance 2026-11-30 pre-Londres ?"
 - "CONG M5/M15 05h00-06h45 UTC 2026-11-30 avec GBP force 67 ?"
 - "Spike WMR Fix 15h45 UTC 2026-11-27 amplitude ?"
+- "**Coalitions** USD/JPY/CAD, EUR/GBP — séparation sur TF < ?"
+- "**Nœud à trois** GBP/EUR/USD — effet relais / contradiction EUR-GBP ?"
+- "**Vélocité d'ouverture** — sessions actives, masque 21h–23h, veto WMR Fix ?"
+- "**3 réactions en zone HTF** (W1/D1/H4) : Rejet / Absorption / Équilibre ?"
 ```
 
 ---

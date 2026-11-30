@@ -263,6 +263,16 @@ python scripts/v10_health_check.py
 
 ---
 
+## 📝 TRACE 2026-11-30 (15h36 Paris / 14:36 UTC) — Baseline `eabf076`
+
+- **Audit archéologique V8/V9** : lois binaires, C13, seuils magiques (5.38/31.39/1.7), XGBoost AUC 0.548 → mis en quarantaine permanente
+- **Création** : `docs/V10/coffre_fort/LEXIQUE_GRAMMAIRE_VIVANTE.md` (8 lentilles vivantes, doctrine probabiliste, moratoire anti-codage 10 séances Double Aveugle)
+- **Maj coffre-fort** : `FICHE_MON_EDGE.md` (lien lexique + 8 lentilles), `CARNET_EXEMPLES_LECTURE.md` (modèle entrée enrichi 3 champs), `PROTOCOLE_COMPRESSEUR_FORENSIQUE_DB.md` (Prompt Maître étendu coalitions, nœud à 3, vélocité, 3 réactions)
+- **Google Doc miroir** : créé pour partage comité (lien non public)
+- **État** : Prêt déploiement Lundi 08:00 UTC inchangé
+
+---
+
 ## 🔎 ÉTAPE 0 SDI TCSWL 600+ — AUDIT PARTIEL (2026-11-30)
 
 | Métrique | Résultat | Preuve |

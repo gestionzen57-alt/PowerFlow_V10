@@ -70,6 +70,13 @@
 
 ---
 
+## 8 Lentilles Vivantes — Référence lexique
+
+> Voir `LEXIQUE_GRAMMAIRE_VIVANTE.md` pour le lexique complet (8 lentilles + quarantaine V8/V9).
+> Statut : **PISTES / VOCABULAIRE VIVANT** — aucune loi absolue, probabilités conditionnées au contexte.
+
+---
+
 ## Scorecard Discipline (Hebdo)
 
 | Semaine | Séances | Discipline % | Trades Plan | Trades Hors Plan | Veto Mental | Notes |
