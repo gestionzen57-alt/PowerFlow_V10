@@ -6,6 +6,7 @@ Lecture seule stricte - ?mode=ro, PRAGMA table_info, IDENTITE TF stricte.
 import sqlite3
 import os
 import sys
+import argparse
 import numpy as np
 import matplotlib
 matplotlib.use('Agg')
@@ -31,6 +32,18 @@ TF_REPLAY_CONFIG = [
     ('closed_m5', 8, 'M5'),
 ]
 
+TF_HTF_CONFIG = [
+    ('closed_w1', 52, 'W1'),
+    ('closed_d1', 60, 'D1'),
+    ('closed_h4', 60, 'H4'),
+]
+
+TF_SCALP_CONFIG = [
+    ('closed_m15', 24, 'M15'),
+    ('closed_m5', 36, 'M5'),
+    ('closed_m1', 90, 'M1'),
+]
+
 def connect_ro(path):
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
 
@@ -52,7 +65,7 @@ def load_tf(conn, tf, hours=10):
     return arr
 
 def load_tf_for_replay(conn, tf, hours):
-    """Charge les données pour le replay 4-TF avec filtrage timestamps futurs."""
+    """Charge les données pour le replay avec filtrage timestamps futurs."""
     return load_tf(conn, tf, hours)
 
 def audit_boite_noire(conn, tf):
@@ -354,6 +367,378 @@ def generate_4tf_replay_plot(conn):
     plt.close()
     return png_path
 
+def generate_htf_replay_plot(conn):
+    """Génère la planche Macro HTF : W1, D1, H4 en grille 1x3 paysage."""
+    tf_data = {}
+    for tf_name, n_bars, label in TF_HTF_CONFIG:
+        cur = conn.cursor()
+        cols = ','.join(['bar_time', 'close', 'high', 'low'] + FORCES + ['fatman_gap'])
+        cur.execute(f"""
+            SELECT {cols} FROM {tf_name}
+            WHERE symbol = ? AND bar_time <= ?
+            ORDER BY bar_time DESC LIMIT ?
+        """, (SYMBOL, int(datetime.now(timezone.utc).timestamp()), n_bars))
+        rows = cur.fetchall()[::-1]
+        if rows:
+            dt = np.dtype([('t', 'i8'), ('close', 'f8'), ('high', 'f8'), ('low', 'f8')] + [(f, 'f8') for f in FORCES] + [('gap', 'f8')])
+            tf_data[label] = np.array(rows, dtype=dt)
+
+    if len(tf_data) < 3:
+        print("Donnees insuffisantes pour planche HTF")
+        return None
+
+    fig = plt.figure(figsize=(21, 7), facecolor='#1a1a2e')
+    gs = fig.add_gridspec(2, 3, hspace=0.18, wspace=0.1, height_ratios=[1.5, 1])
+
+    for col_idx, (label, arr) in enumerate(tf_data.items()):
+        t = [datetime.fromtimestamp(int(x), tz=timezone.utc) for x in arr['t']]
+        close = arr['close']
+        high = arr['high']
+        low = arr['low']
+        gbp = arr['f_gbp']
+        usd = arr['f_usd']
+        eur = arr['f_eur']
+        gap = arr['gap']
+
+        dgbp = np.diff(gbp, prepend=gbp[0])
+        dusd = np.diff(usd, prepend=usd[0])
+
+        congestion = (dgbp * dusd) > 0
+
+        p75_gbp = np.percentile(np.abs(dgbp), 75)
+        p75_usd = np.percentile(np.abs(dusd), 75)
+        strong_dgap = ((dgbp * dusd) < 0) & (np.abs(dgbp) > p75_gbp) & (np.abs(dusd) > p75_usd)
+
+        # Top: Prix avec High/Low
+        ax_price = fig.add_subplot(gs[0, col_idx])
+        ax_price.plot(t, close, color='#ffaa00', linewidth=0.8)
+        ax_price.plot(t, high, color='#555555', linewidth=0.4, alpha=0.6, label='High')
+        ax_price.plot(t, low, color='#555555', linewidth=0.4, alpha=0.6, label='Low')
+        ax_price.fill_between(t, low, high, color='#555555', alpha=0.05)
+        ax_price.set_facecolor('#16213e')
+        ax_price.tick_params(colors='#e0e0e0', labelsize=7)
+        for spine in ax_price.spines.values():
+            spine.set_color('#3d4a6b')
+        ax_price.grid(True, alpha=0.15, color='#3d4a6b')
+        ax_price.set_ylabel(f'{label} Close', color='#e0e0e0', fontsize=8)
+        ax_price.xaxis.set_tick_params(rotation=30)
+
+        # Bottom: Forces SDI
+        ax_force = fig.add_subplot(gs[1, col_idx], sharex=ax_price)
+
+        for i, c in enumerate(congestion):
+            if c and i < len(t) - 1:
+                ax_force.axvspan(t[i], t[i+1], alpha=0.08, color='gray')
+
+        for i, d in enumerate(strong_dgap):
+            if d:
+                ax_force.plot(t[i], gbp[i], 'v', color='#ff4444', markersize=4, alpha=0.8)
+
+        ax_force.plot(t, gbp, color='#FF8C00', linewidth=2.0, label='GBP')
+        ax_force.plot(t, usd, color='#00FFFF', linewidth=2.0, label='USD')
+        ax_force.plot(t, eur, color='#7CFC00', linewidth=1.4, linestyle='--', alpha=0.85, label='EUR')
+
+        ax_force.axhline(y=30, color='#555555', linewidth=0.6, linestyle=':')
+        ax_force.axhline(y=50, color='#555555', linewidth=0.4, linestyle='-')
+        ax_force.axhline(y=70, color='#555555', linewidth=0.6, linestyle=':')
+
+        ax_force.set_facecolor('#16213e')
+        ax_force.tick_params(colors='#e0e0e0', labelsize=7)
+        for spine in ax_force.spines.values():
+            spine.set_color('#3d4a6b')
+        ax_force.grid(True, alpha=0.15, color='#3d4a6b')
+        ax_force.set_ylabel(f'{label} Forces', color='#e0e0e0', fontsize=8)
+        ax_force.set_ylim(0, 100)
+        ax_force.legend(loc='upper left', fontsize=6, facecolor='#16213e', edgecolor='#3d4a6b', labelcolor='#e0e0e0', ncol=3)
+
+        last_state = compute_tf_state(arr)
+        if last_state:
+            title = f"{label} | Close {last_state['close']:.5f} | GBP {last_state['gbp']:.1f} vs USD {last_state['usd']:.1f} | G-U {last_state['gu']:+.1f} Panier {last_state['panier']:.1f}"
+            ax_price.set_title(title, color='#e0e0e0', fontsize=9, pad=4)
+
+    plt.suptitle('V10 SDI TCSWL 600+ Macro HTF (W1/D1/H4) — IDENTITE TF STRICTE',
+                 color='#e0e0e0', fontsize=12, y=0.98)
+
+    png_path = EXPORT_DIR / "replay_gbpusd_htf_latest.png"
+    plt.savefig(png_path, dpi=150, facecolor='#1a1a2e', bbox_inches='tight')
+    plt.close()
+    return png_path
+
+def generate_scalp_replay_plot(conn):
+    """Génère la planche Microscope Scalp LTF : M15, M5, M1 en grille 1x3 paysage."""
+    tf_data = {}
+    for tf_name, n_bars, label in TF_SCALP_CONFIG:
+        cur = conn.cursor()
+        cols = ','.join(['bar_time', 'close', 'high', 'low'] + FORCES + ['fatman_gap'])
+        cur.execute(f"""
+            SELECT {cols} FROM {tf_name}
+            WHERE symbol = ? AND bar_time <= ?
+            ORDER BY bar_time DESC LIMIT ?
+        """, (SYMBOL, int(datetime.now(timezone.utc).timestamp()), n_bars))
+        rows = cur.fetchall()[::-1]
+        if rows:
+            dt = np.dtype([('t', 'i8'), ('close', 'f8'), ('high', 'f8'), ('low', 'f8')] + [(f, 'f8') for f in FORCES] + [('gap', 'f8')])
+            tf_data[label] = np.array(rows, dtype=dt)
+
+    if len(tf_data) < 3:
+        print("Donnees insuffisantes pour planche Scalp")
+        return None
+
+    fig = plt.figure(figsize=(21, 7), facecolor='#1a1a2e')
+    gs = fig.add_gridspec(2, 3, hspace=0.18, wspace=0.1, height_ratios=[1.5, 1])
+
+    for col_idx, (label, arr) in enumerate(tf_data.items()):
+        t = [datetime.fromtimestamp(int(x), tz=timezone.utc) for x in arr['t']]
+        close = arr['close']
+        high = arr['high']
+        low = arr['low']
+        gbp = arr['f_gbp']
+        usd = arr['f_usd']
+        eur = arr['f_eur']
+        gap = arr['gap']
+
+        dgbp = np.diff(gbp, prepend=gbp[0])
+        dusd = np.diff(usd, prepend=usd[0])
+
+        congestion = (dgbp * dusd) > 0
+
+        p75_gbp = np.percentile(np.abs(dgbp), 75)
+        p75_usd = np.percentile(np.abs(dusd), 75)
+        strong_dgap = ((dgbp * dusd) < 0) & (np.abs(dgbp) > p75_gbp) & (np.abs(dusd) > p75_usd)
+
+        # Top: Prix avec High/Low
+        ax_price = fig.add_subplot(gs[0, col_idx])
+        ax_price.plot(t, close, color='#ffaa00', linewidth=0.8)
+        ax_price.plot(t, high, color='#555555', linewidth=0.4, alpha=0.6, label='High')
+        ax_price.plot(t, low, color='#555555', linewidth=0.4, alpha=0.6, label='Low')
+        ax_price.fill_between(t, low, high, color='#555555', alpha=0.05)
+        ax_price.set_facecolor('#16213e')
+        ax_price.tick_params(colors='#e0e0e0', labelsize=7)
+        for spine in ax_price.spines.values():
+            spine.set_color('#3d4a6b')
+        ax_price.grid(True, alpha=0.15, color='#3d4a6b')
+        ax_price.set_ylabel(f'{label} Close', color='#e0e0e0', fontsize=8)
+        ax_price.xaxis.set_tick_params(rotation=30)
+
+        # Bottom: Forces SDI
+        ax_force = fig.add_subplot(gs[1, col_idx], sharex=ax_price)
+
+        for i, c in enumerate(congestion):
+            if c and i < len(t) - 1:
+                ax_force.axvspan(t[i], t[i+1], alpha=0.08, color='gray')
+
+        for i, d in enumerate(strong_dgap):
+            if d:
+                ax_force.plot(t[i], gbp[i], 'v', color='#ff4444', markersize=4, alpha=0.8)
+
+        ax_force.plot(t, gbp, color='#FF8C00', linewidth=2.0, label='GBP')
+        ax_force.plot(t, usd, color='#00FFFF', linewidth=2.0, label='USD')
+        ax_force.plot(t, eur, color='#7CFC00', linewidth=1.4, linestyle='--', alpha=0.85, label='EUR')
+
+        ax_force.axhline(y=30, color='#555555', linewidth=0.6, linestyle=':')
+        ax_force.axhline(y=50, color='#555555', linewidth=0.4, linestyle='-')
+        ax_force.axhline(y=70, color='#555555', linewidth=0.6, linestyle=':')
+
+        ax_force.set_facecolor('#16213e')
+        ax_force.tick_params(colors='#e0e0e0', labelsize=7)
+        for spine in ax_force.spines.values():
+            spine.set_color('#3d4a6b')
+        ax_force.grid(True, alpha=0.15, color='#3d4a6b')
+        ax_force.set_ylabel(f'{label} Forces', color='#e0e0e0', fontsize=8)
+        ax_force.set_ylim(0, 100)
+        ax_force.legend(loc='upper left', fontsize=6, facecolor='#16213e', edgecolor='#3d4a6b', labelcolor='#e0e0e0', ncol=3)
+
+        last_state = compute_tf_state(arr)
+        if last_state:
+            title = f"{label} | Close {last_state['close']:.5f} | GBP {last_state['gbp']:.1f} vs USD {last_state['usd']:.1f} | G-U {last_state['gu']:+.1f} Panier {last_state['panier']:.1f}"
+            ax_price.set_title(title, color='#e0e0e0', fontsize=9, pad=4)
+
+    plt.suptitle('V10 SDI TCSWL 600+ Microscope Scalp (M15/M5/M1) — IDENTITE TF STRICTE',
+                 color='#e0e0e0', fontsize=12, y=0.98)
+
+    png_path = EXPORT_DIR / "replay_gbpusd_scalp_latest.png"
+    plt.savefig(png_path, dpi=150, facecolor='#1a1a2e', bbox_inches='tight')
+    plt.close()
+    return png_path
+
+def get_key_levels(conn):
+    """Extrait les niveaux clés GBP/USD depuis v10_closed.db."""
+    cur = conn.cursor()
+    levels = {}
+
+    # Prev W1 High/Low (semaine précédente = avant-dernière bougie W1)
+    cur.execute("""
+        SELECT high, low FROM closed_w1
+        WHERE symbol = ? AND bar_time <= ?
+        ORDER BY bar_time DESC LIMIT 2
+    """, (SYMBOL, int(datetime.now(timezone.utc).timestamp())))
+    w1_rows = cur.fetchall()
+    if len(w1_rows) >= 2:
+        levels['prev_w1_high'] = w1_rows[1][0]
+        levels['prev_w1_low'] = w1_rows[1][1]
+    if len(w1_rows) >= 1:
+        levels['curr_w1_high'] = w1_rows[0][0]
+        levels['curr_w1_low'] = w1_rows[0][1]
+
+    # Prev D1 High/Low (jour précédent)
+    cur.execute("""
+        SELECT high, low FROM closed_d1
+        WHERE symbol = ? AND bar_time <= ?
+        ORDER BY bar_time DESC LIMIT 2
+    """, (SYMBOL, int(datetime.now(timezone.utc).timestamp())))
+    d1_rows = cur.fetchall()
+    if len(d1_rows) >= 2:
+        levels['prev_d1_high'] = d1_rows[1][0]
+        levels['prev_d1_low'] = d1_rows[1][1]
+
+    # H4 5D High/Low (dernières ~30 barres H4 = 5 jours)
+    cur.execute("""
+        SELECT MAX(high), MIN(low) FROM (
+            SELECT high, low FROM closed_h4
+            WHERE symbol = ? AND bar_time <= ?
+            ORDER BY bar_time DESC LIMIT 30
+        )
+    """, (SYMBOL, int(datetime.now(timezone.utc).timestamp())))
+    h4_5d = cur.fetchone()
+    if h4_5d:
+        levels['h4_5d_high'] = h4_5d[0]
+        levels['h4_5d_low'] = h4_5d[1]
+
+    # Today H1 High/Low (session du jour - barres H1 depuis 00:00 UTC)
+    today_start = int(datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    cur.execute("""
+        SELECT MAX(high), MIN(low) FROM closed_h1
+        WHERE symbol = ? AND bar_time >= ? AND bar_time <= ?
+    """, (SYMBOL, today_start, int(datetime.now(timezone.utc).timestamp())))
+    h1_today = cur.fetchone()
+    if h1_today:
+        levels['today_h1_high'] = h1_today[0]
+        levels['today_h1_low'] = h1_today[1]
+
+    # Today M15 High/Low (session du jour)
+    cur.execute("""
+        SELECT MAX(high), MIN(low) FROM closed_m15
+        WHERE symbol = ? AND bar_time >= ? AND bar_time <= ?
+    """, (SYMBOL, today_start, int(datetime.now(timezone.utc).timestamp())))
+    m15_today = cur.fetchone()
+    if m15_today:
+        levels['today_m15_high'] = m15_today[0]
+        levels['today_m15_low'] = m15_today[1]
+
+    return levels
+
+def compute_distances_to_levels(current_close, levels):
+    """Calcule les distances en pips vers les 2 niveaux les plus proches (au-dessus et en-dessous)."""
+    level_values = []
+    for k, v in levels.items():
+        if v is not None:
+            level_values.append((k, v))
+
+    above = [(k, v) for k, v in level_values if v > current_close]
+    below = [(k, v) for k, v in level_values if v < current_close]
+
+    above_sorted = sorted(above, key=lambda x: x[1])
+    below_sorted = sorted(below, key=lambda x: x[1], reverse=True)
+
+    nearest_above = above_sorted[0] if above_sorted else None
+    nearest_below = below_sorted[0] if below_sorted else None
+
+    pip = 0.0001
+    result = {}
+    if nearest_above:
+        result['nearest_above'] = (nearest_above[0], nearest_above[1], int((nearest_above[1] - current_close) / pip))
+    if nearest_below:
+        result['nearest_below'] = (nearest_below[0], nearest_below[1], int((current_close - nearest_below[1]) / pip))
+
+    return result
+
+def generate_comprehensive_summary(conn, tf_states_all, levels, distances, audit_results, repaint_results, gap_results, var_results):
+    """Génère la mini-fiche texte complète 8-TF + Niveaux Clés."""
+    summary_path = EXPORT_DIR / "audit_sdi_summary.txt"
+    now_str = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+
+    with open(summary_path, 'w') as f:
+        f.write("=== V10 SDI TCSWL 600+ MINI-FICHE 8-TF + NIVEAUX CLES ===\n")
+        f.write(f"Generated: {now_str} UTC\n")
+        f.write("=" * 95 + "\n")
+
+        # Tableau 8-TF
+        f.write(f"{'TF':<4} {'Time(UTC)':<16} {'Close':>9} {'GBP':>6} {'USD':>6} {'G-U':>6} {'Panier':>6} {'dGBP':>6} {'dUSD':>6} {'EUR-GBP':>7} {'State':<6}\n")
+        f.write("-" * 95 + "\n")
+        tf_order = ['W1', 'D1', 'H4', 'H1', 'M30', 'M15', 'M5', 'M1']
+        for label in tf_order:
+            s = tf_states_all.get(label)
+            if s:
+                f.write(f"{label:<4} {s['time']:<16} {s['close']:>9.5f} {s['gbp']:>6.1f} {s['usd']:>6.1f} {s['gu']:>+6.1f} {s['panier']:>6.1f} {s['dgbp']:>+6.2f} {s['dusd']:>+6.2f} {s['eur_gbp']:>+7.2f} {s['state']:<6}\n")
+            else:
+                f.write(f"{label:<4} {'N/A':<16} {'N/A':>9} {'N/A':>6} {'N/A':>6} {'N/A':>6} {'N/A':>6} {'N/A':>6} {'N/A':>6} {'N/A':>7} {'N/A':<6}\n")
+        f.write("-" * 95 + "\n\n")
+
+        # NIVEAUX CLES GBP/USD (max 6 lignes)
+        f.write("NIVEAUX CLES GBP/USD\n")
+        f.write("-" * 95 + "\n")
+
+        if 'prev_w1_high' in levels:
+            f.write(f"Prev W1 High / Low      : {levels['prev_w1_high']:.5f} / {levels['prev_w1_low']:.5f}\n")
+        if 'curr_w1_high' in levels:
+            f.write(f"Curr W1 High / Low      : {levels['curr_w1_high']:.5f} / {levels['curr_w1_low']:.5f}\n")
+        if 'prev_d1_high' in levels:
+            f.write(f"Prev D1 High / Low      : {levels['prev_d1_high']:.5f} / {levels['prev_d1_low']:.5f}\n")
+        if 'h4_5d_high' in levels:
+            f.write(f"H4 5D High / Low        : {levels['h4_5d_high']:.5f} / {levels['h4_5d_low']:.5f}\n")
+        if 'today_h1_high' in levels:
+            f.write(f"Today H1 High / Low     : {levels['today_h1_high']:.5f} / {levels['today_h1_low']:.5f}\n")
+        if 'today_m15_high' in levels:
+            f.write(f"Today M15 High / Low    : {levels['today_m15_high']:.5f} / {levels['today_m15_low']:.5f}\n")
+
+        f.write("\n")
+        f.write("DISTANCES CLOSE ACTUEL -> NIVEAUX PROCHES (pips)\n")
+        f.write("-" * 95 + "\n")
+        if 'nearest_above' in distances:
+            name, val, pips = distances['nearest_above']
+            f.write(f"Au-dessus  : {name} = {val:.5f}  (+{pips} pips)\n")
+        if 'nearest_below' in distances:
+            name, val, pips = distances['nearest_below']
+            f.write(f"En-dessous : {name} = {val:.5f}  (-{pips} pips)\n")
+
+        f.write("\n" + "=" * 95 + "\n")
+        f.write(f"V10 SDI TCSWL 600+ Audit Summary - {now_str} UTC\n")
+        f.write("=" * 95 + "\n\n")
+
+        f.write("1) BOITE NOIRE (sommes forces, quantiles, re-scaling)\n")
+        for tf in TF_TARGETS:
+            r = audit_results[tf]
+            f.write(f"  {tf}: n={r['n_candles']} sum in [{r['sum_min']:.1f},{r['sum_max']:.1f}] mu={r['sum_mean']:.2f} sigma={r['sum_std']:.2f}\n")
+            f.write(f"    f_gbp: q05={r['f_gbp_q05']:.1f} q50={r['f_gbp_q50']:.1f} q95={r['f_gbp_q95']:.1f} eq0={r['f_gbp_eq_0']} eq100={r['f_gbp_eq_100']}\n")
+            f.write(f"    f_usd: q05={r['f_usd_q05']:.1f} q50={r['f_usd_q50']:.1f} q95={r['f_usd_q95']:.1f} eq0={r['f_usd_eq_0']} eq100={r['f_usd_eq_100']}\n")
+            f.write(f"    gbp-usd: q05={r['gbp_usd_q05']:.1f} q50={r['gbp_usd_q50']:.1f} q95={r['gbp_usd_q95']:.1f}\n")
+        f.write("\n2) ANTI-REPAINT (backup vs live)\n")
+        for tf in TF_TARGETS:
+            r = repaint_results[tf]
+            f.write(f"  {tf}: {r['status']} max_diff={r['max_diff']:.2e} mean_diff={r['mean_diff']:.2e} mismatches={r.get('mismatch_count',0)}\n")
+        f.write("\n3) FORMING-CLOSED GAP (moy |delta| sur bar_time communs)\n")
+        for tf in TF_TARGETS:
+            r = gap_results[tf]
+            if r['status'] == 'ok':
+                f.write(f"  {tf}: mean={r['mean_abs_gap']:.2e} max={r['max_abs_gap']:.2e}\n")
+            else:
+                f.write(f"  {tf}: {r['status']}\n")
+        f.write("\n4) BIAIS VARIANCE (std diff, corr GBP vs autres, corr dGBP-USD vs dClose)\n")
+        for tf in TF_TARGETS:
+            r = var_results[tf]
+            if r:
+                f.write(f"  {tf}: sigma(NZD)={r.get('std_diff_f_nzd',0):.4f} sigma(AUD)={r.get('std_diff_f_aud',0):.4f} sigma(EUR)={r.get('std_diff_f_eur',0):.4f}\n")
+                f.write(f"    corr(GBP,USD)={r.get('corr_gbp_f_usd',0):.3f} corr(GBP,EUR)={r.get('corr_gbp_f_eur',0):.3f} corr(GBP,JPY)={r.get('corr_gbp_f_jpy',0):.3f}\n")
+                f.write(f"    corr(dGBP-USD, dClose_t)={r.get('corr_dgbpusd_close_t',0):.3f} corr(dGBP-USD, dClose_t+1)={r.get('corr_dgbpusd_close_t1',0):.3f}\n")
+        f.write("\n5) DERNIERES 20 BOUGIES CLOSED_M15\n")
+        table20 = load_last_20_m15(conn)
+        f.write("Heure | Close | GBP | USD | Gap | dGBP | dUSD | Rang_GBP | Etat\n")
+        f.write("-" * 70 + "\n")
+        for row in table20:
+            f.write(f"{row[0]} | {row[1]:.5f} | {row[2]:.1f} | {row[3]:.1f} | {row[4]:.1f} | {row[5]:.2f} | {row[6]:.2f} | {row[7]}/8 | {row[8]}\n")
+
+    return summary_path
+
 def generate_replay_plot(conn):
     """Ancien plot M5/M15 conserve pour compatibilite."""
     for tf in ['closed_m5', 'closed_m15']:
@@ -448,6 +833,11 @@ def generate_replay_plot(conn):
     return png_path
 
 def main():
+    parser = argparse.ArgumentParser(description='V10 SDI TCSWL 600+ Audit & Replay Generator')
+    parser.add_argument('--mode', choices=['all', 'htf', 'intraday', 'scalp'], default='all',
+                        help='Mode de génération: all (défaut), htf, intraday, scalp')
+    args = parser.parse_args()
+
     print("=== V10 SDI TCSWL 600+ Audit & Replay ===")
     conn = connect_ro(DB_PATH)
     backup_path = find_latest_backup()
@@ -457,6 +847,7 @@ def main():
     else:
         print("Aucun backup trouve - test anti-repaint ignore")
     print(f"DB principale: {DB_PATH}")
+
     audit_results = {}
     repaint_results = {}
     gap_results = {}
@@ -478,86 +869,130 @@ def main():
             print(f"  Std diff f_nzd: {var_results[tf].get('std_diff_f_nzd', 0):.4f} f_aud: {var_results[tf].get('std_diff_f_aud', 0):.4f} f_eur: {var_results[tf].get('std_diff_f_eur', 0):.4f}")
             print(f"  Corr GBP-USD vs close(t): {var_results[tf].get('corr_dgbpusd_close_t', 0):.4f} vs close(t+1): {var_results[tf].get('corr_dgbpusd_close_t1', 0):.4f}")
 
-    png_path_4tf = generate_4tf_replay_plot(conn)
-    if png_path_4tf:
-        size_kb = png_path_4tf.stat().st_size / 1024
-        print(f"Replay 4-TF PNG: {png_path_4tf} ({size_kb:.1f} KB)")
+    png_sizes = {}
 
-    png_path = generate_replay_plot(conn)
-    print(f"Replay PNG: {png_path}")
-
-    table20 = load_last_20_m15(conn)
-
-    tf_states = {}
+    # Charger tous les états TF pour la summary complète
+    tf_states_all = {}
+    # HTF
+    for tf_name, n_bars, label in TF_HTF_CONFIG:
+        cur = conn.cursor()
+        cols = ','.join(['bar_time', 'close'] + FORCES + ['fatman_gap'])
+        cur.execute(f"""
+            SELECT {cols} FROM {tf_name}
+            WHERE symbol = ? AND bar_time <= ?
+            ORDER BY bar_time DESC LIMIT ?
+        """, (SYMBOL, int(datetime.now(timezone.utc).timestamp()), n_bars))
+        rows = cur.fetchall()[::-1]
+        if rows:
+            dt = np.dtype([('t', 'i8'), ('close', 'f8')] + [(f, 'f8') for f in FORCES] + [('gap', 'f8')])
+            arr = np.array(rows, dtype=dt)
+            s = compute_tf_state(arr)
+            if s:
+                tf_states_all[label] = s
+    # Intraday 4-TF
     for tf_name, hours, label in TF_REPLAY_CONFIG:
         arr = load_tf_for_replay(conn, tf_name, hours)
         if arr is not None:
-            tf_states[label] = compute_tf_state(arr)
-
-    ts = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
-    summary_path = EXPORT_DIR / f"audit_sdi_summary.txt"
-    with open(summary_path, 'w') as f:
-        f.write("=== V10 SDI TCSWL 600+ MINI-FICHE 4-TF ===\n")
-        f.write(f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC\n")
-        f.write("-" * 90 + "\n")
-        f.write(f"{'TF':<4} {'Time(UTC)':<16} {'Close':>9} {'GBP':>6} {'USD':>6} {'G-U':>6} {'Panier':>6} {'dGBP':>6} {'dUSD':>6} {'EUR-GBP':>7} {'State':<6}\n")
-        f.write("-" * 90 + "\n")
-        for label in ['H1', 'M30', 'M15', 'M5']:
-            s = tf_states.get(label)
+            s = compute_tf_state(arr)
             if s:
-                f.write(f"{label:<4} {s['time']:<16} {s['close']:>9.5f} {s['gbp']:>6.1f} {s['usd']:>6.1f} {s['gu']:>+6.1f} {s['panier']:>6.1f} {s['dgbp']:>+6.2f} {s['dusd']:>+6.2f} {s['eur_gbp']:>+7.2f} {s['state']:<6}\n")
-            else:
-                f.write(f"{label:<4} {'N/A':<16} {'N/A':>9} {'N/A':>6} {'N/A':>6} {'N/A':>6} {'N/A':>6} {'N/A':>6} {'N/A':>6} {'N/A':>7} {'N/A':<6}\n")
-        f.write("-" * 90 + "\n\n")
+                tf_states_all[label] = s
+    # Scalp LTF
+    for tf_name, n_bars, label in TF_SCALP_CONFIG:
+        cur = conn.cursor()
+        cols = ','.join(['bar_time', 'close'] + FORCES + ['fatman_gap'])
+        cur.execute(f"""
+            SELECT {cols} FROM {tf_name}
+            WHERE symbol = ? AND bar_time <= ?
+            ORDER BY bar_time DESC LIMIT ?
+        """, (SYMBOL, int(datetime.now(timezone.utc).timestamp()), n_bars))
+        rows = cur.fetchall()[::-1]
+        if rows:
+            dt = np.dtype([('t', 'i8'), ('close', 'f8')] + [(f, 'f8') for f in FORCES] + [('gap', 'f8')])
+            arr = np.array(rows, dtype=dt)
+            s = compute_tf_state(arr)
+            if s:
+                tf_states_all[label] = s
 
-        f.write(f"V10 SDI TCSWL 600+ Audit Summary - {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC\n")
-        f.write("=" * 60 + "\n\n")
-        f.write("1) BOITE NOIRE (sommes forces, quantiles, re-scaling)\n")
-        for tf in TF_TARGETS:
-            r = audit_results[tf]
-            f.write(f"  {tf}: n={r['n_candles']} sum in [{r['sum_min']:.1f},{r['sum_max']:.1f}] mu={r['sum_mean']:.2f} sigma={r['sum_std']:.2f}\n")
-            f.write(f"    f_gbp: q05={r['f_gbp_q05']:.1f} q50={r['f_gbp_q50']:.1f} q95={r['f_gbp_q95']:.1f} eq0={r['f_gbp_eq_0']} eq100={r['f_gbp_eq_100']}\n")
-            f.write(f"    f_usd: q05={r['f_usd_q05']:.1f} q50={r['f_usd_q50']:.1f} q95={r['f_usd_q95']:.1f} eq0={r['f_usd_eq_0']} eq100={r['f_usd_eq_100']}\n")
-            f.write(f"    gbp-usd: q05={r['gbp_usd_q05']:.1f} q50={r['gbp_usd_q50']:.1f} q95={r['gbp_usd_q95']:.1f}\n")
-        f.write("\n2) ANTI-REPAINT (backup vs live)\n")
-        for tf in TF_TARGETS:
-            r = repaint_results[tf]
-            f.write(f"  {tf}: {r['status']} max_diff={r['max_diff']:.2e} mean_diff={r['mean_diff']:.2e} mismatches={r.get('mismatch_count',0)}\n")
-        f.write("\n3) FORMING-CLOSED GAP (moy |delta| sur bar_time communs)\n")
-        for tf in TF_TARGETS:
-            r = gap_results[tf]
-            if r['status'] == 'ok':
-                f.write(f"  {tf}: mean={r['mean_abs_gap']:.2e} max={r['max_abs_gap']:.2e}\n")
-            else:
-                f.write(f"  {tf}: {r['status']}\n")
-        f.write("\n4) BIAIS VARIANCE (std diff, corr GBP vs autres, corr dGBP-USD vs dClose)\n")
-        for tf in TF_TARGETS:
-            r = var_results[tf]
-            if r:
-                f.write(f"  {tf}: sigma(NZD)={r.get('std_diff_f_nzd',0):.4f} sigma(AUD)={r.get('std_diff_f_aud',0):.4f} sigma(EUR)={r.get('std_diff_f_eur',0):.4f}\n")
-                f.write(f"    corr(GBP,USD)={r.get('corr_gbp_f_usd',0):.3f} corr(GBP,EUR)={r.get('corr_gbp_f_eur',0):.3f} corr(GBP,JPY)={r.get('corr_gbp_f_jpy',0):.3f}\n")
-                f.write(f"    corr(dGBP-USD, dClose_t)={r.get('corr_dgbpusd_close_t',0):.3f} corr(dGBP-USD, dClose_t+1)={r.get('corr_dgbpusd_close_t1',0):.3f}\n")
-        f.write("\n5) DERNIERES 20 BOUGIES CLOSED_M15\n")
-        f.write("Heure | Close | GBP | USD | Gap | dGBP | dUSD | Rang_GBP | Etat\n")
-        f.write("-" * 70 + "\n")
-        for row in table20:
-            f.write(f"{row[0]} | {row[1]:.5f} | {row[2]:.1f} | {row[3]:.1f} | {row[4]:.1f} | {row[5]:.2f} | {row[6]:.2f} | {row[7]}/8 | {row[8]}\n")
+    # Génération selon le mode
+    if args.mode in ('all', 'htf'):
+        png_path_htf = generate_htf_replay_plot(conn)
+        if png_path_htf:
+            size_kb = png_path_htf.stat().st_size / 1024
+            png_sizes['HTF'] = size_kb
+            print(f"Replay HTF PNG: {png_path_htf} ({size_kb:.1f} KB)")
+
+    if args.mode in ('all', 'intraday'):
+        png_path_4tf = generate_4tf_replay_plot(conn)
+        if png_path_4tf:
+            size_kb = png_path_4tf.stat().st_size / 1024
+            png_sizes['Intraday'] = size_kb
+            print(f"Replay 4-TF PNG: {png_path_4tf} ({size_kb:.1f} KB)")
+
+    if args.mode in ('all', 'scalp'):
+        png_path_scalp = generate_scalp_replay_plot(conn)
+        if png_path_scalp:
+            size_kb = png_path_scalp.stat().st_size / 1024
+            png_sizes['Scalp'] = size_kb
+            print(f"Replay Scalp PNG: {png_path_scalp} ({size_kb:.1f} KB)")
+
+    # Toujours générer l'ancien plot pour compat
+    png_path = generate_replay_plot(conn)
+    print(f"Replay PNG (legacy): {png_path}")
+
+    # Niveaux clés et distances
+    levels = get_key_levels(conn)
+    current_close = tf_states_all.get('M1', {}).get('close', 0)
+    if current_close == 0:
+        current_close = tf_states_all.get('M5', {}).get('close', 0)
+    if current_close == 0:
+        current_close = tf_states_all.get('M15', {}).get('close', 0)
+    distances = compute_distances_to_levels(current_close, levels)
+
+    # Summary complète
+    summary_path = generate_comprehensive_summary(conn, tf_states_all, levels, distances,
+                                                   audit_results, repaint_results, gap_results, var_results)
     print(f"Summary: {summary_path}")
 
-    print("\n=== MINI-FICHE 4-TF (20 lignes max) ===")
+    # Affichage console compact
+    print("\n=== MINI-FICHE 8-TF + NIVEAUX CLES (console) ===")
     print(f"{'TF':<4} {'Time(UTC)':<16} {'Close':>9} {'GBP':>6} {'USD':>6} {'G-U':>6} {'Panier':>6} {'dGBP':>6} {'dUSD':>6} {'EUR-GBP':>7} {'State':<6}")
-    print("-" * 90)
-    for label in ['H1', 'M30', 'M15', 'M5']:
-        s = tf_states.get(label)
+    print("-" * 95)
+    for label in ['W1', 'D1', 'H4', 'H1', 'M30', 'M15', 'M5', 'M1']:
+        s = tf_states_all.get(label)
         if s:
             print(f"{label:<4} {s['time']:<16} {s['close']:>9.5f} {s['gbp']:>6.1f} {s['usd']:>6.1f} {s['gu']:>+6.1f} {s['panier']:>6.1f} {s['dgbp']:>+6.2f} {s['dusd']:>+6.2f} {s['eur_gbp']:>+7.2f} {s['state']:<6}")
         else:
             print(f"{label:<4} {'N/A':<16} {'N/A':>9} {'N/A':>6} {'N/A':>6} {'N/A':>6} {'N/A':>6} {'N/A':>6} {'N/A':>7} {'N/A':<6}")
-    print("-" * 90)
+    print("-" * 95)
+
+    print("\nNIVEAUX CLES GBP/USD")
+    if 'prev_w1_high' in levels:
+        print(f"Prev W1 High / Low      : {levels['prev_w1_high']:.5f} / {levels['prev_w1_low']:.5f}")
+    if 'curr_w1_high' in levels:
+        print(f"Curr W1 High / Low      : {levels['curr_w1_high']:.5f} / {levels['curr_w1_low']:.5f}")
+    if 'prev_d1_high' in levels:
+        print(f"Prev D1 High / Low      : {levels['prev_d1_high']:.5f} / {levels['prev_d1_low']:.5f}")
+    if 'h4_5d_high' in levels:
+        print(f"H4 5D High / Low        : {levels['h4_5d_high']:.5f} / {levels['h4_5d_low']:.5f}")
+    if 'today_h1_high' in levels:
+        print(f"Today H1 High / Low     : {levels['today_h1_high']:.5f} / {levels['today_h1_low']:.5f}")
+    if 'today_m15_high' in levels:
+        print(f"Today M15 High / Low    : {levels['today_m15_high']:.5f} / {levels['today_m15_low']:.5f}")
+
+    print("\nDISTANCES CLOSE ACTUEL -> NIVEAUX PROCHES (pips)")
+    if 'nearest_above' in distances:
+        name, val, pips = distances['nearest_above']
+        print(f"Au-dessus  : {name} = {val:.5f}  (+{pips} pips)")
+    if 'nearest_below' in distances:
+        name, val, pips = distances['nearest_below']
+        print(f"En-dessous : {name} = {val:.5f}  (-{pips} pips)")
 
     if conn_backup:
         conn_backup.close()
     conn.close()
+
+    # Retourner les tailles PNG pour le rapport
+    return png_sizes
 
 if __name__ == '__main__':
     main()

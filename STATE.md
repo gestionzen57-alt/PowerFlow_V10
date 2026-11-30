@@ -1,6 +1,6 @@
 # STATE.md — PowerFlow V10 État Système (2026-11-30)
 
-> **État consolidé pré-déploiement Lundi 2026-11-30 12:17 UTC / 13:17 Paris**
+> **État consolidé 2026-11-30 — Projecteur 3 Optiques et coffre-fort documentaire**
 > **Doctrine** : R1-R10 Plein Potentiel — Zéro restriction sauf R10
 
 ---
@@ -274,18 +274,22 @@ python scripts/v10_health_check.py
 | **Effet session** | Prouvé | Open Londres M5 +0.2855 / M15 +0.2743 vs Asie |
 
 **Fichiers générés** :
+- `exports/replay/replay_gbpusd_htf_latest.png` — W1/D1/H4
 - `exports/replay/replay_gbpusd_4tf_latest.png` — Planche 4-TF (H1/M30/M15/M5)
-- `exports/replay/audit_sdi_summary.txt` — Mini-fiche + audit complet
+- `exports/replay/replay_gbpusd_scalp_latest.png` — M15/M5/M1
+- `exports/replay/audit_sdi_summary.txt` — Mini-fiche 8-TF, niveaux clés et audit complet
 
 ---
 
-## 🎬 PROJECTEUR 4-TF + WORKER #2 (GEMINI PRO)
+## 🎬 PROJECTEUR 3 OPTIQUES + WORKERS
 
 | Composant | Spécification |
 |-----------|---------------|
-| **Génération** | `$env:PYTHONUTF8="1"; python scripts/v10_audit_sdi_and_replay.py` |
+| **Génération** | `$env:PYTHONUTF8="1"; python scripts/v10_audit_sdi_and_replay.py --mode all` (`htf`, `intraday`, `scalp` disponibles) |
 | **Sorties** | PNG + TXT dans `exports/replay/` (taille variable) |
 | **Worker Visuel #2** | Gemini Pro (Compte Google Pro #2) |
+| **Worker Forensique** | Lecture en mode `ro` d'une copie froide SQLite hors `data/` ; digest factuel à confronter au carnet |
+| **IDENTITÉ TF** | Tables `closed_w1` à `closed_m1` lues séparément ; `G-U` et `Panier` affichés distinctement |
 | **Flux** | Principal → 2 fichiers légers → Worker #2 → `[LIVRABLE POUR ARCHITECTE PRINCIPAL]` (texte seul) |
 | **JAMAIS transmis** | `.db`, `.env`, `key.pem`, `telegram.json`, secrets |
 | **Coût Tour de Contrôle** | **0 token image** — retour texte uniquement |
@@ -315,7 +319,7 @@ sha256sum core/v10/v10_bridge_v11.py
 
 ---
 
-**ÉTAT DOCUMENTÉ** : 2026-11-30 12:17 UTC / 13:17 Paris (audit SDI partiel + architecture cible 3 terminaux + Projecteur 4-TF + Worker #2)
+**ÉTAT DOCUMENTÉ** : 2026-11-30 (audit SDI partiel + architecture cible 3 terminaux + Projecteur 3 Optiques + Worker Forensique). Les trois SHA-256 ci-dessus ont été recalculés sur les fichiers locaux et restent inchangés.
 **ARCHITECTE** : ZCode (Plein Potentiel Activé)  
 **PROCHAINE MISE À JOUR** : Post-déploiement Lundi (T+30min live)
 

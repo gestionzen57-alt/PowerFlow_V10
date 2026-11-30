@@ -79,6 +79,29 @@ Circuit partagé documenté pour ZCode, Gemini et Codex. Prochaine action : ouvr
 
 **Prochaine action.** Déploiement Lundi 08:00 UTC — 3 terminaux MT4, Bridge v11, Cortex observe_only, Health check T+5min.
 
+
+## 30 novembre 2026 (13:26 UTC / 14:26 Paris) — Comité d'Experts : Moratoire Anti-Codage + Doctrine Probabiliste + Architecture Miroir
+
+**Rapporteur.** Siège 7.
+**Objection.** Siège 3 — Prématurité du codage de règles empiriques sans confrontation statistiquement significative.
+**Test départageant.** 10 séances Double Aveugle (Rituel Double Aveugle documenté dans `CARNET_EXEMPLES_LECTURE.md`).
+
+**Délibération.**
+- Les "Règles Empiriques" de `FICHE_MON_EDGE.md` sont **rétrogradées** en **"Hypothèses & Pistes Contextuelles en cours de calibration"** — aucune loi absolue, probabilités conditionnées au contexte.
+- 3 briques de grammaire formalisées : (1) Provenance force (>70/<30/30-70), (2) Croisement vs Repulsion/Rejet (point rencontre M15), (3) Ancrage zones HTF (W1/D1/H4 + cohérence panier).
+- Création `CARNET_EXEMPLES_LECTURE.md` — journal vivant au format Rituel Double Aveugle (Date | Contexte HTF | Lecture Søn à froid | Digest Forensique MFE/MAE | Ce que l'exemple affine). Initialisé avec 2 exemples réels (27/11 et 30/11 matin).
+- Création `PROTOCOLE_COMPRESSEUR_FORENSIQUE_DB.md` — Architecture Cognitive en Miroir à 2 étages :
+  - Étage 1 : Worker Compresseur Forensique (Gemini secondaire + exécution Python sur **COPIE FROIDE** `v10_closed.db`/`v10_forming.db` via `D:\Backup_V10\`, JAMAIS WAL actif, JAMAIS secrets).
+  - Étage 2 : Tour de Contrôle Maïeutique (compte principal, privé des .db bruts) → filtre lecture Søn par questions ciblées → confronte `[DIGEST FORENSIQUE QUOTIDIEN]` (≤45 lignes) → nourrit Carnet.
+- Mise à jour `PROTOCOLE_REPLAY_4TF_WORKER.md` → **Projecteur 3 Optiques** (`--mode all|htf|intraday|scalp`) : Optique 1 Macro (W1/D1/H4), Optique 2 Intraday (H1/M30/M15/M5), Optique 3 Microscope Scalp (M15/M5/M1 — gâchette sur zone HTF uniquement, PAS de ping-pong IA en live) + Mini-fiche 8-TF (0 token image).
+- SHA-256 verrouillés dans `STATE.md` (EA.mq4, EA.ex4, bridge_v11.py).
+
+**Décision.** **Moratoire Anti-Codage Prématuré / Doctrine Probabiliste** actée. Aucune règle ne durcit en code avant 10+ confrontations dans le Carnet. Flux opératoire : Projecteur 3 Optiques → Worker Visuel #2 (live) + Worker Forensique DB (autopsie froide) → Tour de Contrôle Maïeutique → `CARNET_EXEMPLES_LECTURE.md`.
+
+**Réserve.** Siège 2 — Vigilance sur sur-interprétation microstructure / bruit M1.
+
+**Prochaine action.** Alimenter Carnet sur 10+ séances (Double Aveugle) avant toute promotion en règle codifiée. Déploiement Lundi 08:00 UTC inchangé.
+
 ## 2026-11-29T17:09:17Z — Correctif monitor v11
 Correctif du busy-wait 100% CPU dans scripts/v10_monitor.py : recv_multipart() attend RCVTIMEO=1000 ; bloc duplique supprime. Validation ciblee : 23 passed (tests/test_v10_monitor_v11.py, PYTHONUTF8=1). Aucun ordre broker ni recette d'ouverture.
 

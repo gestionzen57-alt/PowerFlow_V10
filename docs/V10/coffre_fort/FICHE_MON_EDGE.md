@@ -46,13 +46,27 @@
 
 ---
 
-## Règles Empiriques Déjà Validées en Live
+## Hypothèses & Pistes Contextuelles en cours de calibration (aucune loi absolue — probabilités conditionnées au contexte)
 
-### Règle #1 — 30/11 13h09 Paris (1.3061)
-> **Ne jamais vendre/acheter un alignement H1/M30 quand la devise motrice est déjà en extreme (`>70` ou `<30`) tant que M15 reste en `CONG` et sans clôture M5 recroisant dans le sens du flux.**
+### Piste #1 — 30/11 13h09 Paris (1.3061)
+> **Hypothèse** : un alignement H1/M30 avec une devise motrice extrême (`>70` ou `<30`), M15 en `CONG` et aucune clôture M5 favorable invite à attendre une confirmation. Chaque force reste propre à son TF.
+> → *Statut : piste à confronter sur 10+ séances — voir `CARNET_EXEMPLES_LECTURE.md` Exemple #02*
 
-### Cas d'école Pre-Londres — 30/11 05h00-06h45 UTC
-> **Un rang 8/8 sur M15 (`GBP 67.0`) est un piège quand M5 congestionne puis se retourne 1h avant M15 avec `EUR-GBP ≈ 0`.**
+### Piste #2 — Cas d'école Pre-Londres — 30/11 05h00-06h45 UTC
+> **Hypothèse** : un rang 8/8 sur M15 (`GBP 67.0`) accompagné d'une congestion M5 et de `EUR-GBP ≈ 0` peut signaler un piège selon le contexte.
+> → *Statut : piste à confronter sur 10+ séances — voir `CARNET_EXEMPLES_LECTURE.md` Exemple #02 (a)*
+
+---
+
+## 3 Briques de Grammaire (Intégrées au Rituel Double Aveugle)
+
+| # | Brique | Description | Référence Carnet |
+|---|--------|-------------|------------------|
+| 1 | **Provenance de la force** | `>70` = extrême haut · `<30` = extrême bas · `30–70` = neutre | `CARNET_EXEMPLES_LECTURE.md` § Briques |
+| 2 | **Croisement vs Repulsion / Rejet** (Point de rencontre M15) | L'intention (Repulsion) souvent plus forte que le simple Croisement | `CARNET_EXEMPLES_LECTURE.md` Exemple #01 |
+| 3 | **Ancrage sur zones HTF** | `W1 / D1 / H4` + cohérence panier (`EUR-GBP`, `Panier` vs `G-U`) | `CARNET_EXEMPLES_LECTURE.md` Exemples #01, #02 |
+
+> **Règle d'or** : Ces briques ne sont **JAMAIS** des règles absolues. Elles sont des **lentilles de lecture probabiliste** à confronter via le **Rituel Double Aveugle** documenté dans `CARNET_EXEMPLES_LECTURE.md`.
 
 ---
 

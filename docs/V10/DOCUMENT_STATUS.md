@@ -10,7 +10,8 @@
 |---|---|---|
 | `docs/V10/DOCTRINE_PLEIN_POTENTIEL.md` | **La loi** — autonomie totale, performant prime | Référence |
 | `docs/V10/MANIFESTE_EXISTENCE_HERMES.md` | Héritage + état de l'edge | Chaque jalon |
-| `docs/V10/STATE.md` | État pipeline complet (état courant en tête) | Chaque phase livrée |
+| `STATE.md` | État système officiel du dépôt, dont les SHA-256 locaux | Chaque phase livrée |
+| `docs/V10/STATE.md` | Historique du pipeline cognitif (document déjà suivi) | Archive de phase |
 | `docs/V10/CACHE_BOARD.md` | Snapshot live opérationnel | Chaque session |
 | `reports/v10_shadow_edge_*.json` | Track record edge OVERLAP | Chaque run |
 | `docs/V10/DOCUMENT_STATUS.md` | Ce fichier | Chaque sprint |
@@ -21,6 +22,11 @@
 | `docs/V10/V10_TROUBLESHOOTING.md` | Diagnostic, logs, erreurs courantes, rollback | Dépannage |
 | `docs/V10/CHANGELOG_V10.md` | Historique versions, migrations, roadmap | Référence |
 | `PROCEDURE_LANCEMENT.md` | Procédure complète lancement | Chaque release |
+| `docs/V10/coffre_fort/CHARTE_ET_OBJECTIFS.md` | Identité Søn, 5 lois, 4 sas, plan 3 phases | Jalon |
+| `docs/V10/coffre_fort/FICHE_MON_EDGE.md` | Edge SDI TCSWL 600+ — hypothèses contextuelles | Chaque séance |
+| `docs/V10/coffre_fort/PROTOCOLE_REPLAY_4TF_WORKER.md` | **Projecteur 3 Optiques** + Worker Visuel #2 + Worker Forensique | Chaque release |
+| `docs/V10/coffre_fort/CARNET_EXEMPLES_LECTURE.md` | **Journal vivant** d'exemples rapportés à vérifier (Rituel Double Aveugle) | Chaque séance |
+| `docs/V10/coffre_fort/PROTOCOLE_COMPRESSEUR_FORENSIQUE_DB.md` | **Architecture Miroir 2 étages** Worker Forensique → Tour Contrôle | Architecture |
 
 ---
 

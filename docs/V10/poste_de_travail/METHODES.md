@@ -2,6 +2,37 @@
 
 Utiliser les trois fiches ci-dessous depuis GPT, ZCode ou Hermes. L’état technique vit dans `STATE.md`, la hiérarchie documentaire dans `docs/V10/DOCUMENT_STATUS.md` et les décisions de session dans le [journal](JOURNAL.md).
 
+---
+
+## Triptyque Opératoire (Nouveau — 2026-11-30)
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ 1. PROJECTEUR 3 OPTIQUES (scripts/v10_audit_sdi_and_replay.py --mode ...)  │
+│    ├── Optique 1 HTF (Macro)      → replay_gbpusd_htf_latest.png           │
+│    ├── Optique 2 Intraday         → replay_gbpusd_4tf_latest.png           │
+│    └── Optique 3 Scalp (Microscope) → replay_gbpusd_scalp_latest.png       │
+│    └── Mini-fiche 8-TF + Niveaux Clés → audit_sdi_summary.txt (0 token img)│
+└─────────────────────────────────────────────────────────────────────────────┘
+                                    ↓
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ 2. DEUX WORKERS PARALLÈLES                                                   │
+│    ├── Worker Visuel #2 (Gemini Pro — live)                                 │
+│    │   └── Reçoit PNG + TXT selon optique → [LIVRABLE POUR ARCHITECTE]     │
+│    └── Worker Forensique DB (Gemini secondaire + Python — autopsie froide) │
+│        └── Lit COPIE FROIDE (D:\Backup_V10\) → [DIGEST FORENSIQUE QUOTIDIEN]│
+└─────────────────────────────────────────────────────────────────────────────┘
+                                    ↓
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ 3. TOUR DE CONTRÔLE MAÏEUTIQUE (Compte Principal)                           │
+│    ├── Filtre lecture Søn par questions ciblées                             │
+│    ├── Confronte [LIVRABLE VISUEL] + [DIGEST FORENSIQUE]                    │
+│    └── Nourrit → CARNET_EXEMPLES_LECTURE.md (Rituel Double Aveugle)        │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+> **Règle d’or** : Aucune règle ne durcit en code avant 10+ confrontations dans le Carnet (Moratoire Anti-Codage Prématuré).
+
 ## Reprendre et clôturer une session
 
 1. Confirmer la racine avec `git rev-parse --show-toplevel`. Sous Windows, le profil PowerShell peut ouvrir V8 malgré le dossier demandé. Exécuter `Set-Location -LiteralPath 'D:\Projet\V10'` et vérifier la racine.

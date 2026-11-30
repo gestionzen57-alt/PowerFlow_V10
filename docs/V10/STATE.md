@@ -1,11 +1,10 @@
 # V10 STATE — État du pipeline cognitif V10
 
-> **🔴 ÉTAT COURANT (2026-11-27 13:45 UTC, ZCode — Identity TF corrigée)**
-> Branche `feat/zcode-night`, HEAD `99c38cc`, **1392+/1392 tests V10 verts**.
-> **IDENTITY TF CORRIGÉE** : Mapping FATMAN_TF_MAP = IDENTITÉ (M15→M15, H1→H1, H4→H4, D1→D1).
-> **AUDIT VSA P1-P10 LIVRÉ** : 9 commits atomiques, doctrine Tom Williams alignée
-> (close_location, σ-bands, end-of-bar, Fatman=filtre, gate triple, Effort/Résultat étendu).
-> R10 inchangé : DD max 10%, position max 2%, levier max 5x, kill switch CEO.
+> **ARCHIVE DE PHASE (2026-11-30 13:26 UTC / 14:26 Paris, ZCode — Doctrine Probabiliste + 3 Optiques + Compresseur Forensique)**
+> Référence au moment de la rédaction : branche `main`, HEAD `53ab9c23ce71044b9d24367cf11ae6bcd4190421`, **1403 tests V10 verts**. L'état officiel actuel est dans `../../STATE.md`.
+> **IDENTITY TF** : Mapping FATMAN_TF_MAP = IDENTITÉ (M15→M15, H1→H1, H4→H4, D1→D1) — **verrouillé**.
+> **AUDIT VSA P1-P10** : 9 commits atomiques, doctrine Tom Williams alignée.
+> **R10** : DD max 10%, position max 2%, levier max 5x, kill switch CEO — **ACTIF (DD=0%)**.
 
 ---
 
@@ -138,9 +137,32 @@
 ## 🔒 DOCTRINE V10 RESPECTÉE
 
 R1-AGIR ✅ · R2 additif pur ✅ · R3 INVENTER ✅ · R5 CoT ✅ ·
-R6 fail-open ✅ · R7 tests verts 1392+ ✅ · R8 auto-calibration ✅ ·
+R6 fail-open ✅ · R7 tests verts 1403+ ✅ · R8 auto-calibration ✅ ·
 R9 audit honnête ✅ · **R10 capital protégé ✅ (seul garde-fou — DD max 10%)**
 
 ---
 
-*MAJ automatique — 2026-11-27 13:45 UTC — Identity TF corrigée, tous tests verts (1392+), DB live vérifiée*
+## 🔐 SHA-256 DE RÉFÉRENCE (Verrouillés — ne pas modifier sans comité)
+
+| Fichier | SHA-256 | Date |
+|---------|---------|------|
+| `ea/V10_EA.mq4` | `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c` | 2026-11-30 07:49:59 UTC |
+| `ea/V10_EA.ex4` | `80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f` | 2026-11-30 07:50:29 UTC |
+| `core/v10/v10_bridge_v11.py` | `81edc0cc516207ec57854c32e23bf378d3c51fefdcd98ea042d53f9eb03fbbb4` | 2026-11-30 |
+
+---
+
+## 🏛️ DÉCISION COMITÉ — 2026-11-30 13:26 UTC / 14:26 Paris
+
+| Élément | Décision |
+|---------|----------|
+| **Rapporteur** | Siège 7 |
+| **Objection** | Siège 3 (prématurité codage règles) |
+| **Test départageant** | 10 séances Double Aveugle (Rituel) |
+| **Décision** | **Moratoire Anti-Codage Prématuré / Doctrine Probabiliste** — Aucune règle ne durcit en code avant 10+ confrontations dans `CARNET_EXEMPLES_LECTURE.md` |
+| **Architecture** | Flux 3 Optiques (HTF/Intraday/Scalp) + Compresseur Forensique DB (Miroir 2 étages) |
+| **Réserve** | Siège 2 (vigilance sur sur-interprétation Microstructure) |
+
+---
+
+*Archive — 2026-11-30 13:26 UTC / 14:26 Paris — Doctrine Probabiliste + 3 Optiques + Compresseur Forensique, référence 53ab9c2, 1403 tests verts*
