@@ -75,4 +75,35 @@ Les valeurs ci-dessous proviennent des notes de séance ; aucun digest tiré d'u
 
 ---
 
-*Prochaines entrées : ajouter au fil de l'eau, respecter le format Rituel Double Aveugle.*
+### Exemple #02 (Archive) — Séance 2026-11-23 (hors compteur Double Aveugle)
+
+| Champ | Détail |
+|-------|--------|
+| **Date** | 2026-11-23 |
+| **Contexte HTF** | W1/D1/H4 : EUR structurellement fort, USD faible, GBP neutre |
+| **Lecture de Søn à froid** | Repulsion M15 07h30 UTC sur zone `Prev D1 High 1.0895` ; M5 en congestion, pas de confirmation ; `EUR-GBP` neutre. |
+| **Fallback M30** | Repli d'observation sur M30 consigné pour cette archive ; conserver les forces M30 séparées de M15 et M5. |
+| **Digest Forensique** | MAE `-2.1p`, MFE `+8.4p` (à confronter sur copie froide) |
+| **Ce que l'exemple affine** | Hypothèse : Repulsion M15 sans confirmation M5 sur zone HTF forte = attente préférée. Échantillon insuffisant. |
+| **Statut** | **Archive — Piste à confronter (hors Double Aveugle)** |
+
+---
+
+### Exemple #03 (Archive) — Séance 2026-11-27 (hors compteur Double Aveugle)
+
+| Champ | Détail |
+|-------|--------|
+| **Date** | 2026-11-27 |
+| **Contexte HTF** | W1 Low `1.30109` approché ; D1 range ; H4 USD dominant (Escalier #8→#2) |
+| **Lecture de Søn à froid** | 2 Repulsions M15 rapportées sur horloge (`07h00 UTC` et `12h00 UTC`) autour de `Prev D1 High 1.31233` ; `EUR-GBP` contradicteur à `09h45 UTC` (`-30.2`). |
+| **Digest Forensique** | Repulsion 07h00 : MAE `0.0p`, MFE `+10.6p`  \|  Repulsion 12h00 : MAE `-1.9p`, MFE `+9.7p` |
+| **Contre-exemples (pièges)** | Croisement piège `09h45 UTC` contredit par `EUR-GBP -30.2` (MAE `-9.0p`) |
+| **Observation WMR Fix** | Spike contraire `+10.8p` rapporté à `15h45 UTC` ; distinct du masque 21h–23h UTC. |
+| **Éligibilité** | **ELIGIBLE FULL** dans l'archive du 27/11 ; ce libellé ne valide aucune règle de trading. |
+| **Addendum Domino** | Piste de rotation **AUD/NZD/GBP → CAD/USD/JPY** ; lire les coalitions et leur succession sur chaque TF isolé, sans agréger les forces inter-TF. Chronologie et portée à confronter sur copie froide. |
+| **Ce que l'exemple affine** | Repulsion M15 sur zone HTF lue forces TF séparées + contexte horaire ; piège intrabar forming vs closed noté. |
+| **Statut** | **Archive — Piste forte à confronter (hors Double Aveugle)** |
+
+---
+
+*Prochaines entrées : ajouter au fil de l'eau, respecter le format Rituel Double Aveugle. Compteur Double Aveugle maintenu à **1/10** (Exemple #01 = Séance 2026-11-30 VALIDÉE).*

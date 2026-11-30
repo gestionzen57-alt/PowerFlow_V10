@@ -1,5 +1,9 @@
 # Journal de reprise · PowerFlow V10
 
+## 30 novembre 2026 — 21h28 UTC / 22h28 Paris
+
+Archives #2 (23/11, fallback M30) et #3 (27/11, ELIGIBLE FULL, addendum Domino AUD/NZD/GBP → CAD/USD/JPY) consignées dans le Carnet ; compteur Double Aveugle maintenu à **1/10**. Les pistes d'imbrication multi-TF et de coalitions restent des **PISTES**, avec IDENTITÉ TF stricte et quarantaine V8/V9. Fiches HTML autonomes archivées et création de la skill `powerflow-v10-imbrication-coalitions` signalées dans la passation, mais artefacts non localisés dans `docs/V10/` ni dans les skills du dépôt lors de cette vérification. Prochaine vraie Séance #2/10 ciblée sur `2026-07-07` ; cette date précède l'entrée et demande clarification. Trois SHA-256 R9 inchangés (voir `STATE.md` du poste de travail).
+
 ## 29 novembre 2026 — Reprise de ZCode par GPT
 
 **Objet.** Rendre la reprise possible depuis le dépôt après une interruption. Le mandat de Søn, les méthodes et les points ci-dessous restent lisibles sur Windows et dans un autre outil. [Mandat](MANDAT.md) · [Méthodes et comité](METHODES.md)

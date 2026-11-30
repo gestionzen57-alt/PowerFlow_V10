@@ -32,3 +32,22 @@
 - XGBoost V8 (AUC 0.548)
 
 > Ces artefacts appartiennent à l'archive V8/V9. Ils sont **interdits** dans tout code, doc ou rituel V10.
+
+---
+
+## Imbrications Multi-TF & Dominos de Coalitions — Statut PISTES
+
+> **Référence** : Lentilles L4 (Coalitions en angle), L6 (Imbrication temporelle), L11 (Divergence Dual-Force & Rotation panier).
+> **Statut universel** : **PISTE / HYPOTHÈSE À CONFRONTER** — Aucune vérité absolue, aucune règle rigide. Minimum 10+ séances par piste.
+
+| Piste | Description | Repères d'observation |
+|-------|-------------|----------------------|
+| **Cascade M5→M15→M30→H1 vs Pliure H4** | L'extrême M5 s'allège tant que M15/M30/H1 gardent marge (Cascade de Potentiel L9) ; la pliure H4 (ex. USD Escalier #8→#2) cadence la direction globale sans jamais agréger les forces inter-TF. | M5 pic → M15 Repulsion axe 50 → M30/H1 compression → H4 Escalier ; chaque TF lu isolément. |
+| **Domino USD coupant NZD puis AUD avant GBP** | Force USD monte en coalition USD/JPY/CAD (L4) ; NZD puis AUD s'effondrent en premier (séparation de coalition sur TF <) ; GBP résiste plus longtemps par inertie (L6) avant traversée Extrême→Extrême M1 (L12). | Ordre d'effondrement : NZD → AUD → CAD/JPY → GBP ; horloge UTC/Paris/MT4 GMT+2 alignée. |
+| **Addendum Archive #3 : Domino AUD/NZD/GBP → CAD/USD/JPY** | Rotation de coalitions rapportée le 27/11, au statut **PISTE** ; succession temporelle à vérifier sur copie froide. | Forces SDI TCSWL 600+ de chaque TF conservées séparément ; aucune agrégation inter-TF, aucune règle codifiée. |
+| **Lisibilité M30/H1 — Climax volume sans rupture de mur** | Volume M5 : assèchement compression (330 ticks) → libération 580/628 ticks (+76%/+90%) → climax M1 172/180 ticks **sans rupture du mur majeur** (1.3000 + W1 Low 1.30109 → rejet 1.3006→1.3038). | M30/H1 forces dynamiques bornées (17.4 / 20.1) ; mur de prix tient (L10). |
+| **Repère horloge UTC / Paris / MT4 GMT+2** | Tous les repères temporels (Repulsion 07h00/12h00 UTC, Noeud 15h05 NY, Repulsion 16h50, Veto WMR 16h45 Paris) sont exprimés en **triple horloge** pour lisibilité cross-session. | UTC = référence ; Paris = UTC+1 (hiver) / UTC+2 (été) ; MT4 = GMT+2 (broker). |
+
+---
+
+*Prochaines pistes : enrichir au fil des 10 séances Double Aveugle.*
