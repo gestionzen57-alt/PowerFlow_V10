@@ -19,7 +19,7 @@
 ## Modèle d'entrée — Rituel Double Aveugle
 
 | Date | Contexte HTF | Lecture de Søn à froid | Digest Forensique (MFE/MAE) | **Coalitions & séparation TF <** | **Vélocité / Ouverture fenêtre** | **TF en avance vs TF menteur** | Ce que l'exemple affine |
-|------|--------------|------------------------|------------------------------|----------------------------------|----------------------------------|--------------------------------|--------------------------|
+|------|--------------|------------------------|------------------------------|----------------------------------|----------------------------------|----------------------------------|--------------------------|
 
 ---
 
@@ -52,6 +52,26 @@ Les valeurs ci-dessous proviennent des notes de séance ; aucun digest tiré d'u
 | **(b) `12h47 UTC / 13h47 Paris`** | `1.3062`, 5e CONG M15 collée au low du jour `1.30554` sous `Prev W1 Low 1.30755`, USD >70 H1/M30, attente du prochain point de rencontre M15 |
 | **Ce que l'exemple affine** | Hypothèses contextuelles : le rang M15 sans confirmation M5 peut motiver l'attente ; une congestion M15 près du W1 Low appelle une nouvelle observation. Chaque force reste attachée à son TF ; aucun veto systématique déduit de ces deux séances. |
 | **Statut** | **Piste forte à confronter sur 10+ séances** |
+
+---
+
+### Exemple #03 — Séance #1/10 Double Aveugle VALIDÉE — 27 → 30 novembre 2026 (chiffres consignés dans les notes de séance ; contre-vérification des DB hors de ce lot)
+
+| Champ | Détail |
+|-------|--------|
+| **Date** | 2026-11-30 (Séance #1/10 Double Aveugle VALIDÉE — période 27 → 30 novembre 2026) |
+| **Contexte HTF** | W1 Low `1.30109` testé ; D1 range ; H4 USD dominant (Escalier USD #8 → #2) ; H1 Bosse dégressive 43.6p + relais CAD NY |
+| **H4 — Escalier USD** | USD force #8 → #2 sur H4 (franchissement progressif) ; relais de session CAD rejoignant USD/JPY à NY sur H1 |
+| **H1 — Bosse dégressive + Relais CAD** | Pic 43.6p ; relais CAD sur NY |
+| **M15 — Chute Différentielle + Cross + Noeud + Repulsion axe 50** | Pic ~80.8 à 11h30 ; Cross 12h15 ; variation GBP -17.0 vs USD -7.9, soit variation G-U -9.1p (14h45-15h45 MT4) ; Noeud compression multi-devises 15h05 NY (4-5 devises < 4 pts) ; Repulsion axe 50 16h50 (-19.3p) ; piège intrabar forming vs closed |
+| **M5 — Double Top + Pic + Noeud + Repulsion + Divergence Dual-Force** | Double Top 1.30923 ; Pic 84.6 11h20→13h00 (+25.6p) ; MAE 1.1p ; Noeud 15h05 (-24.4p) ; Repulsion axe 50 16h50 (-19.3p) ; Divergence Dual-Force M5 16h05→17h10* : prix plus bas, GBP 13.5→44.6 plus haut, USD 69.7→60.7 plus bas ; Rotation plafond panier ~400 (EUR/GBP → USD/JPY → CAD/JPY) |
+| **M1 — Cassure Low Jour + Traversée Extrême→Extrême + Volume Climax** | Cassure plus bas jour 1.30226 à 16h56 ; Traversée complète Extrême→Extrême (USD 22.8→76.2 / GBP 71.9→18.9) ; Vélocité brute -10 pts/min ; Divergence précoce M1 ; Volume climax/absorption 172/180 ticks |
+| **Volume M5** | Assèchement compression parallèle (330 ticks à 14h55) → 580 ticks à 15h05 (+76% vs 330), puis 628 à 15h15 (+90% vs 330) |
+| **Extrêmes Dynamiques par TF (17h MT4)** | H1 20.1 / M30 17.4 / M15 12.9 ; Mur majeur 1.3000 + creux hebdo 1.30109 → Rejet 1.3006→1.3038 |
+| **Cascade de Potentiel** | Extrême M5 = pause/allègement tant que M15/M30/H1/H4 gardent marge |
+| **Observation WMR Fix** | Veto 16h45 Paris respecté (pas de trade) |
+| **Ce que l'exemple affine** | 12 Lentilles Vivantes illustrées sur cette séance, à confronter aux 9 séances restantes ; Chute Différentielle, Noeud compression multi-devises, Escalier HTF, Divergence Dual-Force, Volume M5 et traversée M1 restent des pistes conditionnelles ; Veto WMR Fix observé. |
+| **Statut** | **Séance #1/10 VALIDÉE — 12 Lentilles Vivantes au statut PISTES probabilistes** |
 
 ---
 

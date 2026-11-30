@@ -70,10 +70,11 @@
 
 ---
 
-## 8 Lentilles Vivantes — Référence lexique
+## 12 Lentilles Vivantes — Référence lexique
 
-> Voir `LEXIQUE_GRAMMAIRE_VIVANTE.md` pour le lexique complet (8 lentilles + quarantaine V8/V9).
+> Voir `LEXIQUE_GRAMMAIRE_VIVANTE.md` pour le lexique complet (12 lentilles + quarantaine V8/V9).
 > Statut : **PISTES / VOCABULAIRE VIVANT** — aucune loi absolue, probabilités conditionnées au contexte.
+> Compteur Double Aveugle : **1/10** (Séance #1 validée 30/11/2026).
 
 ---
 

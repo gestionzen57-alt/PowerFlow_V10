@@ -137,3 +137,20 @@ Capture live [x] | Simulation/Paper [ ] | Execution Broker [ ]. Health check `--
 ## 2026-11-30 — Correctif MemoryError Bridge / Fatman
 
 `MemoryError` après 6h16 ; trou de capture de 17 min (1020 s) autour de 16:35 UTC. SHA Git Fatman mis en cache ; suivi EA Bridge borné. Revue ciblée : 11 tests passés, `CLOSE_WAIT=0` sur :31685. SHA-256 du code et du test consignés dans `STATE.md`.
+
+## 30 novembre 2026 (16:49 UTC / 17:49 Paris) — Comité d'Experts : Validation Séance #1/10 + Passage 8→12 Lentilles
+
+**Rapporteur.** Siège 7.
+**Objection.** Siège 3 — Test départageant < 5s (seuil de validation).
+**Test départageant.** 9 séances suivantes documentées en 3-5 lignes à froid (Rituel Double Aveugle).
+
+**Délibération.**
+- **Séance #1/10 Double Aveugle** : VALIDÉE par le Comité (période 27 → 30 novembre 2026 ; chiffres consignés dans les notes de séance, DB non contre-vérifiées dans ce lot documentaire).
+- **Passage 8 → 12 Lentilles Vivantes** : L9 Cascade Potentiel, L10 Extrêmes Dynamiques & Mur Prix, L11 Divergence Dual-Force & Rotation Panier, L12 Volume M5/M1 & Microscope Extrême→Extrême — documentées sur la séance 30/11, au statut PISTES probabilistes.
+- **Objection Siège 3** : Test départageant insuffisant (< 5s). Décision : exiger 9 séances supplémentaires documentées à froid (3-5 lignes chacune) avant relèvement objection.
+- **Moratoire Anti-Codage** : MAINTENU — aucune règle ne durcit en code avant 10+ confrontations dans le Carnet (1/10 validée).
+- **Réserve Siège 2** : Vigilance sur dédoublonnage pré-fix GMT+2 en lecture (règle d'hygiène ajoutée dans `PROTOCOLE_COMPRESSEUR_FORENSIQUE_DB.md` : `bar_time + durée ≤ created_at + 120s`).
+
+**Décision.** Séance #1/10 validée. 12 Lentilles actées comme pistes. Moratoire maintenu. Prochaines 9 séances en Double Aveugle à documenter à froid. Synchronisation du Google Doc miroir déclarée par le Comité Experts.
+
+**Prochaine action.** Alimenter Carnet sur 9 séances suivantes (Double Aveugle) avant toute promotion en règle codifiée. Déploiement Lundi 08:00 UTC inchangé.

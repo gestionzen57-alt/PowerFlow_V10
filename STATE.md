@@ -1,6 +1,6 @@
 # STATE.md — PowerFlow V10 État Système (2026-11-30)
 
-> **État consolidé 2026-11-30 — Projecteur 3 Optiques et coffre-fort documentaire**
+> **État consolidé 2026-11-30 16:49 UTC / 17:49 Paris — Projecteur 3 Optiques et coffre-fort documentaire**
 > **Doctrine** : R1-R10 Plein Potentiel — Zéro restriction sauf R10
 
 ---
@@ -287,6 +287,19 @@ python scripts/v10_health_check.py
 - `exports/replay/replay_gbpusd_4tf_latest.png` — Planche 4-TF (H1/M30/M15/M5)
 - `exports/replay/replay_gbpusd_scalp_latest.png` — M15/M5/M1
 - `exports/replay/audit_sdi_summary.txt` — Mini-fiche 8-TF, niveaux clés et audit complet
+
+---
+
+## ✅ SÉANCE #1/10 DOUBLE AVEUGLE VALIDÉE — 2026-11-30 (16:49 UTC / 17:49 Paris)
+
+| Élément | Statut |
+|---------|--------|
+| **Séance #1/10 Double Aveugle** | ✅ VALIDÉE (période 27 → 30 novembre 2026) |
+| **12 Lentilles Vivantes** | Documentées sur la séance ; statut **PISTES probabilistes** (LEXIQUE_GRAMMAIRE_VIVANTE.md) |
+| **Google Doc Miroir** | Synchronisation déclarée par le Comité Experts |
+| **Moratoire Anti-Codage Prématuré** | ✅ MAINTENU (10 séances Double Aveugle requises avant toute règle codifiée) |
+| **Commit de référence** | `eabf0760` (HEAD avant cette mise à jour) |
+| **SHA-256 intacts** | EA.mq4 `dbe20a25...` / EA.ex4 `80ae5c4c...` / Bridge `f9e72669...` (voir section HASHES) |
 
 ---
 

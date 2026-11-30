@@ -1,21 +1,25 @@
-# LEXIQUE DE GRAMMAIRE VIVANTE — 8 LENTILLES (PowerFlow V10)
+# LEXIQUE DE GRAMMAIRE VIVANTE — 12 LENTILLES (PowerFlow V10)
 
 > **Doctrine** : Probabilités × Contextes × Conditions — **IDENTITÉ TF stricte** — **Moratoire Anti-Codage Prématuré** (10 séances Double Aveugle). Aucune loi absolue, aucun seuil magique.
 
 ---
 
-## Les 8 Lentilles Vivantes
+## Les 12 Lentilles Vivantes
 
 | # | Lentille | Description courte |
 |---|----------|-------------------|
 | 1 | **Provenance, séjour, cycle d'extrême** | Atteint / Tenu / Revisite / Double · Courbure & pliure · Bosses dégressives |
-| 2 | **4 suites d'un rapprochement** | Croisement tenu · Décroisement · Repulsion (frolement/rejet) · Congestion (CONG) |
-| 3 | **Nœud à trois** | GBP / EUR / USD · Effet relais / contradiction **EUR-GBP** |
-| 4 | **Coalitions en angle** | USD/JPY/CAD · EUR/GBP · Risk-On vs refuge · **Séparation de coalition sur TF <** |
+| 2 | **4 suites d'un rapprochement** | Croisement tenu · Décroisement · Repulsion (frolement/rejet) · Congestion (CONG) · **Chute Differentielle** (ex. M15 30/11 14h45-15h45 MT4 : GBP -17.0 vs USD -7.9, soit variation G-U -9.1p ; deux courbes même sens peuvent avoir un différentiel de vélocité) + **piège intrabar forming vs closed** sur repulsion axe 50 |
+| 3 | **Nœud à trois** | GBP / EUR / USD · Effet relais / contradiction **EUR-GBP** · **Nœuds de compression multi-devises sur heure clé** (4-5 devises < 4 pts à l'ouverture NY 15h05 MT4) |
+| 4 | **Coalitions en angle** | USD/JPY/CAD · EUR/GBP · Risk-On vs refuge · **Séparation de coalition sur TF <** · **Escalier de franchissement HTF** (USD #8 → #2 sur H4) + **relais de session** (CAD rejoignant USD/JPY à NY sur H1) |
 | 5 | **Vélocité & ouverture de fenêtre temporelle** | Sessions actives & nouvelles bougies structurantes · Masque 21h–23h UTC · Veto WMR Fix |
 | 6 | **Imbrication temporelle** | Quel TF « ment » par inertie vs quel TF est « en avance » selon explosion/compression de volatilité — **sans jamais agréger les TFs** |
 | 7 | **Inférence USD & piège panier** | Séparer duel **G-U** vs **Panier** · Anti-force fantôme |
 | 8 | **3 réactions du prix sur zone HTF** | **Rejet** · **Absorption** · **Équilibre** (zones W1/D1/H4) |
+| 9 | **Cascade de Potentiel (Marge de Course Inter-TF)** | Un extrême rapide (M5) est une pause/allègement tant que M15/M30/H1/H4 gardent de la marge |
+| 10 | **Extrêmes Dynamiques par TF & Mur de Prix** | Bornes dynamiques par TF (30/11 17h MT4 : H1 20.1 / M30 17.4 / M15 12.9) + empilement sur mur majeur (1.3000 + creux hebdo 1.30109 → rejet 1.3006→1.3038) |
+| 11 | **Divergence Dual-Force (Bilatérale) & Rotation des Extrêmes du Panier** | Creux/sommets antagonistes des 2 forces face au prix (M5 16h05→17h10* : prix plus bas, GBP 13.5→44.6 plus haut, USD 69.7→60.7 plus bas) + rotation du plafond panier ~400 (EUR/GBP → USD/JPY → CAD/JPY) |
+| 12 | **Volume (Compression / Libération & Rejet) et Microscope M1 (Extrême → Extrême)** | Assèchement volume en compression parallèle M5 (330 ticks à 14h55) puis 580 à 15h05 (+76% vs 330) et 628 à 15h15 (+90% vs 330) ; M1 divergence précoce, vélocité brute (-10 pts/min), cassure plus bas du jour 1.30226 à 16h56 + traversée complète Extrême→Extrême (USD 22.8→76.2 / GBP 71.9→18.9) + climax/absorption (172/180 ticks) |
 
 ---
 
