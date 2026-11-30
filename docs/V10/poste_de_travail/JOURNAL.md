@@ -61,6 +61,24 @@ Circuit partagé documenté pour ZCode, Gemini et Codex. Prochaine action : ouvr
 **Perimetre.** scripts/v10_init_dbs.py contient un correctif additionnel _migrate_ticks necessaire aux nouveaux tests ; inclusion autorisee par Son avec les preuves du commit 62a540d. Le commit anterieur 62a540d porte les preuves de preouverture hors liste produit.
 **Prochain geste.** Apres resolution du perimetre, commit cible, integration main, publication par scripts/v10_git_push.ps1 et comparaison HEAD/origin/main ; ensuite recette live a l'ouverture.
 
+
+## 30 novembre 2026 (12:17 UTC / 13:17 Paris) — Lot Documentaire Complet + Coffre-Fort + Fix Colonne Gap
+
+**Objectif.** Finaliser la documentation de référence (coffre-fort), corriger l'ambiguïté colonne Gap, figer l'architecture 3 terminaux MT4, valider l'Étape 0 SDI.
+
+**Preuve.**
+- `scripts/v10_audit_sdi_and_replay.py` : colonne `Gap` remplacée par `G-U` (f_gbp - f_usd, signe conservé) + `Panier` (fatman_gap Max-Min) — lecture seule `mode=ro` respectée, IDENTITÉ TF stricte (`closed_h1`, `closed_m30`, `closed_m15`, `closed_m5` séparés).
+- `docs/V10/coffre_fort/CHARTE_ET_OBJECTIFS.md` — Identité Søn, engrenage psychologique, 5 lois, 4 sas, 5 mots-clés, plan 3 phases.
+- `docs/V10/coffre_fort/FICHE_MON_EDGE.md` — Comparaison backup/live M1/M5/M15 (maxΔ=0.00), repères affichés 30/50/70, effet session à confirmer, 3 piliers, 5 mécaniques, 5 pièges.
+- `docs/V10/coffre_fort/PROTOCOLE_REPLAY_4TF_WORKER.md` — Architecture 3 terminaux MT4, commande génération, pont Gemini Pro Worker #2, prompt maître complet.
+- `STATE.md` — Horodatage 2026-11-30 12:17 UTC / 13:17 Paris, architecture cible 3 terminaux, Projecteur 4-TF + Worker #2, SHA-256 réels inchangés ; `e9a2f743` est une référence antérieure.
+
+**Décision.** Documentation de référence dans le coffre-fort. Architecture 3 terminaux à valider lors de la recette live.
+
+**Limite.** Recette réelle MT4 → Bridge → DB → Cortex requise à l'ouverture avant confirmation UTC live de bout en bout.
+
+**Prochaine action.** Déploiement Lundi 08:00 UTC — 3 terminaux MT4, Bridge v11, Cortex observe_only, Health check T+5min.
+
 ## 2026-11-29T17:09:17Z — Correctif monitor v11
 Correctif du busy-wait 100% CPU dans scripts/v10_monitor.py : recv_multipart() attend RCVTIMEO=1000 ; bloc duplique supprime. Validation ciblee : 23 passed (tests/test_v10_monitor_v11.py, PYTHONUTF8=1). Aucun ordre broker ni recette d'ouverture.
 

@@ -45,3 +45,4 @@ NUL
 *.key
 
 data/
+exports/replay/

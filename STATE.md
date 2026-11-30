@@ -1,6 +1,6 @@
 # STATE.md — PowerFlow V10 État Système (2026-11-30)
 
-> **État consolidé pré-déploiement Lundi 2026-11-30 08:00 UTC**
+> **État consolidé pré-déploiement Lundi 2026-11-30 12:17 UTC / 13:17 Paris**
 > **Doctrine** : R1-R10 Plein Potentiel — Zéro restriction sauf R10
 
 ---
@@ -33,23 +33,38 @@
 
 ---
 
-## ⚙️ CONFIGURATION EA DÉPLOIEMENT (8 CHARTS MAX)
+## ⚙️ CONFIGURATION EA DÉPLOIEMENT — ARCHITECTURE CIBLE 3 TERMINAUX MT4
 
-### Bridge Limit : `max_concurrent_eas = 8`
+### Terminal #1 — MODE_CLOSED (8 TFs) — Source de Vérité
+| Chart | Timeframe | Mode | DB Cible | Topics ZMQ |
+|-------|-----------|------|----------|------------|
+| #1 | M1 | **MODE_CLOSED** | `v10_closed.db` | `closed.m1` |
+| #2 | M5 | **MODE_CLOSED** | `v10_closed.db` | `closed.m5` |
+| #3 | M15 | **MODE_CLOSED** | `v10_closed.db` | `closed.m15` |
+| #4 | M30 | **MODE_CLOSED** | `v10_closed.db` | `closed.m30` |
+| #5 | H1 | **MODE_CLOSED** | `v10_closed.db` | `closed.h1` |
+| #6 | H4 | **MODE_CLOSED** | `v10_closed.db` | `closed.h4` |
+| #7 | D1 | **MODE_CLOSED** | `v10_closed.db` | `closed.d1` |
+| #8 | W1 | **MODE_CLOSED** | `v10_closed.db` | `closed.w1` |
 
-| Chart | Timeframe | Mode | Priorité | DB Cible | Topics ZMQ |
-|-------|-----------|------|----------|----------|------------|
-| **#1** | M1 | **MODE_TICK** | CRITIQUE | `v10_ticks_m1.db` | `ticks.m1` |
-| **#2** | M1 | **MODE_FORMING** | CRITIQUE | `v10_forming.db` | `forming.m1` |
-| **#3** | M1 | **MODE_CLOSED** | CRITIQUE | `v10_closed.db` | `closed.m1` |
-| **#4** | M5 | **MODE_CLOSED** | HAUTE | `v10_closed.db` | `closed.m5` |
-| **#5** | M15 | **MODE_CLOSED** | HAUTE | `v10_closed.db` | `closed.m15` |
-| **#6** | M30 | **MODE_CLOSED** | HAUTE | `v10_closed.db` | `closed.m30` |
-| **#7** | H1 | **MODE_CLOSED** | HAUTE | `v10_closed.db` | `closed.h1` |
-| **#8** | H4 | **MODE_CLOSED** | HAUTE | `v10_closed.db` | `closed.h4` |
+### Terminal #2 — MODE_FORMING + EveryTick (8 TFs) — Visuel Temps Réel
+| Chart | Timeframe | Mode | DB Cible | Topics ZMQ |
+|-------|-----------|------|----------|------------|
+| #1 | M1 | **MODE_FORMING** | `v10_forming.db` | `forming.m1` |
+| #2 | M5 | **MODE_FORMING** | `v10_forming.db` | `forming.m5` |
+| #3 | M15 | **MODE_FORMING** | `v10_forming.db` | `forming.m15` |
+| #4 | M30 | **MODE_FORMING** | `v10_forming.db` | `forming.m30` |
+| #5 | H1 | **MODE_FORMING** | `v10_forming.db` | `forming.h1` |
+| #6 | H4 | **MODE_FORMING** | `v10_forming.db` | `forming.h4` |
+| #7 | D1 | **MODE_FORMING** | `v10_forming.db` | `forming.d1` |
+| #8 | W1 | **MODE_FORMING** | `v10_forming.db` | `forming.w1` |
 
-> **Manquants (slots pleins)** : D1, W1, MODE_FORMING sur TF > M1
-> **Pour les activer** : modifier `max_concurrent_eas` dans `v10_bridge_v11.py` → relancer bridge
+### Terminal #3 — MODE_TICK M1 Uniquement — Protège IDENTITÉ TF
+| Chart | Timeframe | Mode | DB Cible | Topics ZMQ |
+|-------|-----------|------|----------|------------|
+| #1 | M1 | **MODE_TICK** | `v10_ticks_m1.db` | `ticks.m1` |
+
+> **Invariant IDENTITÉ TF** : Chaque terminal écrit dans sa DB dédiée. Terminal #3 isole le flux tick M1 (template `ticks_m1_template` + partitions quotidiennes) pour éviter toute contamination des TF supérieurs. `max_concurrent_eas = 8` par terminal (24 EAs total si 3 terminaux).
 
 ### Paramètres Communs EA
 ```mq4
@@ -248,12 +263,42 @@ python scripts/v10_health_check.py
 
 ---
 
-## 🔐 HASHES & REPRODUCTIBILITÉ (R9)
+## 🔎 ÉTAPE 0 SDI TCSWL 600+ — AUDIT PARTIEL (2026-11-30)
+
+| Métrique | Résultat | Preuve |
+|----------|----------|--------|
+| **Comparaison backup/live (maxΔ)** | **0.00** | Barres communes M1/M5/M15 ; forming→closed non mesuré |
+| **Oscillateur** | Causal 0–100 | SDI TCSWL 600+ validé |
+| **Repères affichés** | 30 / 50 / 70 | Validation statistique à compléter |
+| **Somme des forces** | Variable | M1 : 279.27–493.37 ; M5 : 325.69–600.00 ; M15 : 200.00–600.00 |
+| **Effet session** | Prouvé | Open Londres M5 +0.2855 / M15 +0.2743 vs Asie |
+
+**Fichiers générés** :
+- `exports/replay/replay_gbpusd_4tf_latest.png` — Planche 4-TF (H1/M30/M15/M5)
+- `exports/replay/audit_sdi_summary.txt` — Mini-fiche + audit complet
+
+---
+
+## 🎬 PROJECTEUR 4-TF + WORKER #2 (GEMINI PRO)
+
+| Composant | Spécification |
+|-----------|---------------|
+| **Génération** | `$env:PYTHONUTF8="1"; python scripts/v10_audit_sdi_and_replay.py` |
+| **Sorties** | PNG + TXT dans `exports/replay/` (taille variable) |
+| **Worker Visuel #2** | Gemini Pro (Compte Google Pro #2) |
+| **Flux** | Principal → 2 fichiers légers → Worker #2 → `[LIVRABLE POUR ARCHITECTE PRINCIPAL]` (texte seul) |
+| **JAMAIS transmis** | `.db`, `.env`, `key.pem`, `telegram.json`, secrets |
+| **Coût Tour de Contrôle** | **0 token image** — retour texte uniquement |
+| **Prompt Maître** | `docs/V10/coffre_fort/PROTOCOLE_REPLAY_4TF_WORKER.md` |
+
+---
+
+## 🔐 HASHES & REPRODUCTIBILITÉ (R9) — Commit `e9a2f743`
 
 ```bash
 # Git
 git rev-parse HEAD
-# HEAD final : résultat de git rev-parse HEAD après intégration et publication (référence dynamique ; un commit ne peut contenir son propre SHA)
+# e9a2f743 (référence antérieure ; HEAD évolue avec cette publication)
 
 # EA source
 sha256sum ea/V10_EA.mq4
@@ -270,9 +315,9 @@ sha256sum core/v10/v10_bridge_v11.py
 
 ---
 
-**ÉTAT VALIDÉ** : 2026-11-29 08:40 UTC (correction bridge v11 logging + validation live 22h)  
+**ÉTAT DOCUMENTÉ** : 2026-11-30 12:17 UTC / 13:17 Paris (audit SDI partiel + architecture cible 3 terminaux + Projecteur 4-TF + Worker #2)
 **ARCHITECTE** : ZCode (Plein Potentiel Activé)  
-**PROCHAINE MISE À JOUR** : Ce soir 22h post-ouverture marché (T+30min live)
+**PROCHAINE MISE À JOUR** : Post-déploiement Lundi (T+30min live)
 
 ## Revue finale pré-ouverture — 2026-11-29T15:51:30Z
 
