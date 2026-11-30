@@ -133,3 +133,7 @@ Capture live [x] | Simulation/Paper [ ] | Execution Broker [ ]. Health check `--
 **Décision.** Coffre-fort documentaire complet. Architecture Miroir 2 étages + Projecteur 3 Optiques + Lexique 8 lentilles = triptyque opératoire verrouillé.
 
 **Prochaine action.** Déploiement Lundi 08:00 UTC — 3 terminaux MT4, Bridge v11, Cortex observe_only, Health check T+5min. Alimenter Carnet sur 10+ séances Double Aveugle avant toute promotion en règle codifiée.
+
+## 2026-11-30 — Correctif MemoryError Bridge / Fatman
+
+`MemoryError` après 6h16 ; trou de capture de 17 min (1020 s) autour de 16:35 UTC. SHA Git Fatman mis en cache ; suivi EA Bridge borné. Revue ciblée : 11 tests passés, `CLOSE_WAIT=0` sur :31685. SHA-256 du code et du test consignés dans `STATE.md`.

@@ -17,7 +17,7 @@ import sqlite3
 import sys
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -732,6 +732,50 @@ class EAMessageParser:
 # BRIDGE PRINCIPAL v1.1
 # ──────────────────────────────────────────────────────────────────────────────
 
+# ──────────────────────────────────────────────────────────────────────────────
+# BOUNDED LRU CACHE FOR EA TRACKING
+# ──────────────────────────────────────────────────────────────────────────────
+
+class BoundedLRUCache:
+    """LRU cache with fixed maxlen - auto-evicts oldest entries."""
+
+    def __init__(self, maxlen: int = 1000):
+        self.maxlen = maxlen
+        self._cache: OrderedDict[str, float] = OrderedDict()
+
+    def __setitem__(self, key: str, value: float):
+        if key in self._cache:
+            self._cache.move_to_end(key)
+        self._cache[key] = value
+        if len(self._cache) > self.maxlen:
+            self._cache.popitem(last=False)
+
+    def __getitem__(self, key: str) -> float:
+        value = self._cache[key]
+        self._cache.move_to_end(key)
+        return value
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._cache
+
+    def get(self, key: str, default=None) -> float:
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            return self._cache[key]
+        return default
+
+    def __len__(self) -> int:
+        return len(self._cache)
+
+    def keys(self):
+        return self._cache.keys()
+
+    def items(self):
+        return self._cache.items()
+
+    def clear(self):
+        self._cache.clear()
+
 # Module logger
 logger = logging.getLogger("v10_bridge_v11")
 
@@ -780,11 +824,11 @@ class V10BridgeV11:
             "queue_pending": 0,
             "errors": 0,
             "start_time": time.time(),
-            "last_ea_seen": {},
+            "last_ea_seen": BoundedLRUCache(maxlen=1000),
         }
         # Rate-limiting for EA connection logs (avoid spam when EA reconnects rapidly)
-        self._ea_connect_log: Dict[str, float] = {}
-        self._ea_disconnect_log: Dict[str, float] = {}
+        self._ea_connect_log = BoundedLRUCache(maxlen=100)
+        self._ea_disconnect_log = BoundedLRUCache(maxlen=100)
         self._last_tick_ms: int = 0
         self.pending_writes = []
         self.last_flush = time.time()

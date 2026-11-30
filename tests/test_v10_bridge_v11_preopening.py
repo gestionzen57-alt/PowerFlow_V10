@@ -500,3 +500,106 @@ class TestBridgeSocketCleanup:
                 await server_task
             except asyncio.CancelledError:
                 pass
+
+
+class TestBridgeMemoryBounds:
+    """Test memory bounds for internal structures."""
+
+    @pytest.mark.asyncio
+    async def test_200_messages_no_subprocess_no_leak(self, bridge_config, monkeypatch):
+        """Simulate 200 messages/connections, verify bounded structures and no subprocess calls."""
+        from v10_init_dbs import create_forming_db, create_closed_db, create_ticks_db
+        create_forming_db(bridge_config.db_forming_path)
+        create_closed_db(bridge_config.db_closed_path)
+        create_ticks_db(bridge_config.db_ticks_path)
+
+        # Use separate ports for test
+        test_tcp_port = 31687
+        test_zmq_port = 5557
+        bridge_config.tcp_port = test_tcp_port
+        bridge_config.zmq_pub_port = test_zmq_port
+
+        bridge = V10BridgeV11(bridge_config)
+
+        # Start bridge server in background
+        server_task = asyncio.create_task(bridge.start())
+        await asyncio.sleep(0.5)
+
+        try:
+            import v10_fatman_v21
+            original_popen = v10_fatman_v21.subprocess.Popen
+            original_run = v10_fatman_v21.subprocess.run
+            original_check_output = v10_fatman_v21.subprocess.check_output
+            subprocess_called = []
+
+            def track_popen(*args, **kwargs):
+                subprocess_called.append(("Popen", args, kwargs))
+                return original_popen(*args, **kwargs)
+
+            def track_run(*args, **kwargs):
+                subprocess_called.append(("run", args, kwargs))
+                return original_run(*args, **kwargs)
+
+            def track_check_output(*args, **kwargs):
+                subprocess_called.append(("check_output", args, kwargs))
+                return original_check_output(*args, **kwargs)
+
+            monkeypatch.setattr(v10_fatman_v21.subprocess, "Popen", track_popen)
+            monkeypatch.setattr(v10_fatman_v21.subprocess, "run", track_run)
+            monkeypatch.setattr(v10_fatman_v21.subprocess, "check_output", track_check_output)
+
+            # Send 200 rapid connections
+            for i in range(200):
+                reader, writer = await asyncio.open_connection(
+                    bridge_config.tcp_host, bridge_config.tcp_port
+                )
+
+                msg = make_test_msg("m1", is_forming=True, bar_time=1800000000 + i)
+                writer.write(json.dumps(msg).encode())
+                await writer.drain()
+
+                writer.close()
+                await writer.wait_closed()
+
+                await asyncio.sleep(0.001)  # Very small delay
+
+            # Give time for all messages to be processed
+            await asyncio.sleep(2.0)
+
+            # Verify all messages were received
+            assert bridge.stats["messages_received"] == 200, \
+                f"Expected 200 messages, got {bridge.stats['messages_received']}"
+
+            # Verify DB writes
+            bridge.db.commit()
+
+            conn_forming = sqlite3.connect(bridge_config.db_forming_path)
+            count = conn_forming.execute("SELECT COUNT(*) FROM forming_m1 WHERE symbol=?", ("GBPUSD",)).fetchone()[0]
+            conn_forming.close()
+
+            assert count == 200, f"Expected 200 DB rows, got {count}"
+
+            # Verify bounded structures
+            assert len(bridge.stats["last_ea_seen"]) <= 1000, \
+                f"last_ea_seen grew beyond maxlen: {len(bridge.stats['last_ea_seen'])}"
+            assert len(bridge._ea_connect_log) <= 100, \
+                f"_ea_connect_log grew beyond maxlen: {len(bridge._ea_connect_log)}"
+            assert len(bridge._ea_disconnect_log) <= 100, \
+                f"_ea_disconnect_log grew beyond maxlen: {len(bridge._ea_disconnect_log)}"
+
+            # Verify NO subprocess calls during message processing
+            assert len(subprocess_called) == 0, \
+                f"subprocess called during message processing: {subprocess_called}"
+
+            # Verify no leaked client handler tasks
+            all_tasks = [t for t in asyncio.all_tasks() if not t.done()]
+            client_tasks = [t for t in all_tasks if "handle_ea" in str(t) or "_handle_ea" in str(t)]
+            assert len(client_tasks) == 0, f"Leaked client handler tasks: {len(client_tasks)}"
+
+        finally:
+            bridge.stop()
+            server_task.cancel()
+            try:
+                await server_task
+            except asyncio.CancelledError:
+                pass

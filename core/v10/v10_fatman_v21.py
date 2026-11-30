@@ -353,6 +353,23 @@ class ForcesSnapshot:
 class AdaptiveCurrencyEngine:
     """Moteur Fatman v2.1 adaptatif pour UNE devise."""
 
+    # Class-level cached git_sha (computed once at import)
+    _git_sha: Optional[str] = None
+
+    @classmethod
+    def _get_cached_git_sha(cls) -> str:
+        if cls._git_sha is None:
+            try:
+                cls._git_sha = subprocess.check_output(
+                    ["git", "rev-parse", "--short", "HEAD"],
+                    cwd=Path(__file__).resolve().parents[2],
+                    stderr=subprocess.DEVNULL,
+                    timeout=2
+                ).decode().strip()
+            except Exception:
+                cls._git_sha = "unknown"
+        return cls._git_sha
+
     def __init__(self, currency: str, tf_seconds: int, gap_model: Optional[GapModel] = None):
         self.currency = currency
         self.tf_seconds = tf_seconds
@@ -542,7 +559,7 @@ class AdaptiveCurrencyEngine:
         warmup_ok = self.bars_processed >= FATMAN_PARAMS["warmup_min_bars"]
 
         # Versioning metadata
-        git_sha = self._get_git_sha()
+        git_sha = self._get_cached_git_sha()
         param_hash = hashlib.sha256(json.dumps(FATMAN_PARAMS, sort_keys=True).encode()).hexdigest()[:16]
         data_fp = hashlib.sha256(f"{bar.bar_time}:{raw_force}".encode()).hexdigest()[:16]
 
@@ -597,17 +614,6 @@ class AdaptiveCurrencyEngine:
         elif hour in [23, 0, 1]:
             return "ASIA_NEWS"
         return "NEWS_UNKNOWN"
-
-    def _get_git_sha(self) -> str:
-        try:
-            return subprocess.check_output(
-                ["git", "rev-parse", "--short", "HEAD"],
-                cwd=Path(__file__).resolve().parents[2],
-                stderr=subprocess.DEVNULL,
-                timeout=2
-            ).decode().strip()
-        except Exception:
-            return "unknown"
 
     def get_state(self) -> dict:
         return {

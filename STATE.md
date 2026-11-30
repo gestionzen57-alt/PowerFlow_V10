@@ -198,8 +198,7 @@ Le bridge v11 logguait **chaque** reconnexion EA (toutes les ~1s) au niveau INFO
 ### Solution Appliquée (`core/v10/v10_bridge_v11.py`)
 1. **Logger dédié** : `logger = logging.getLogger("v10_bridge_v11")` au lieu de `logging` root
 2. **Rate-limiting par IP** (pas par port éphémère) : max 1 log INFO connect/disconnect par IP toutes les 30s
-   - `_ea_connect_log: Dict[str, float] = {}` — clé = IP
-   - `_ea_disconnect_log: Dict[str, float] = {}` — clé = IP
+   - `_ea_connect_log`, `_ea_disconnect_log` : caches LRU bornés à 100 IP chacun
 3. **Logs DEBUG** pour les reconnexions rapides (invisibles en INFO)
 4. **Stats interval 60s** (au lieu de 30s) pour réduire le bruit STATS
 5. **Config logging** : `asyncio` et `zmq` à WARNING, bridge logger à INFO
@@ -324,12 +323,20 @@ sha256sum ea/V10_EA.ex4
 
 # Bridge
 sha256sum core/v10/v10_bridge_v11.py
-# 81edc0cc516207ec57854c32e23bf378d3c51fefdcd98ea042d53f9eb03fbbb4
+# f9e72669e3364f7379464cff57ebed6b2a65a73c0acbd3758943782c2f902ddc
+
+# Fatman v2.1
+sha256sum core/v10/v10_fatman_v21.py
+# 4d37395e54abc1efdea518feda5f045c41ce613d81dee0334594eb9d008fedec
+
+# Test bridge ciblé
+sha256sum tests/test_v10_bridge_v11_preopening.py
+# 98102c9d308d9abb603f414ce4a80234d3bac31197524598ad43e8dfa7fa94f7
 ```
 
 ---
 
-**ÉTAT DOCUMENTÉ** : 2026-11-30 (audit SDI partiel + architecture cible 3 terminaux + Projecteur 3 Optiques + Worker Forensique). Les trois SHA-256 ci-dessus ont été recalculés sur les fichiers locaux et restent inchangés.
+**ÉTAT DOCUMENTÉ** : 2026-11-30 (audit SDI partiel + architecture cible 3 terminaux + Projecteur 3 Optiques + Worker Forensique). Les SHA-256 ci-dessus ont été recalculés sur les fichiers locaux ; ceux du Bridge, de Fatman et du test reflètent le correctif MemoryError.
 **ARCHITECTE** : ZCode (Plein Potentiel Activé)  
 **PROCHAINE MISE À JOUR** : Post-déploiement Lundi (T+30min live)
 
@@ -353,3 +360,7 @@ Bridge : flush SQLite 1000 ms, file disque désactivée par défaut, commit cond
 R9 : les trois SHA-256 ci-dessus ont été recalculés sur les octets locaux. L'EX4 est daté 30 s après le MQ4. `ToISO8601UTC` formate une valeur déjà convertie ; l'offset broker est soustrait une seule fois dans les appels. `g_lastClosedBarSent` marque une barre clôturée seulement après envoi réussi.
 
 Live : `CLOSE_WAIT=0` sur :31685 ; test ciblé `10 passed` ; health check `--require-live` : code 0 avec `PYTHONUTF8=1`. Le health check affiche encore des retards négatifs M1/M5 dans les DB ; vérifier l'EA effectivement chargé dans MT4 avant de conclure à une normalisation UTC live de bout en bout.
+
+## Correctif MemoryError Bridge / Fatman — 2026-11-30
+
+Après 6h16 de fonctionnement, un `MemoryError` a précédé un trou de capture de 17 min (1020 s) autour de 16:35 UTC. Le SHA Git Fatman est désormais mémorisé et les caches de suivi EA du Bridge sont bornés. Test ciblé : `11 passed` avec `PYTHONUTF8=1` ; `CLOSE_WAIT=0` sur :31685. Empreintes du lot : Bridge, Fatman et test ci-dessus.
