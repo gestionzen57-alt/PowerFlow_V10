@@ -850,24 +850,46 @@ class V10BridgeV11:
             logger.debug(f"EA connected: {ea_id}")
 
         self.stats["last_ea_seen"][ea_id] = time.time()
-        buffer = bytearray()
 
         try:
-            # EA sends JSON and closes connection — read all data until EOF
-            data = await reader.read()
-            if not data:
-                return
+            # Read all data until EOF with timeout, handling partial reads
+            buffer = bytearray()
+            while True:
+                try:
+                    # Read with 2s timeout to detect stalled connections
+                    data = await asyncio.wait_for(reader.read(65536), timeout=2.0)
+                except asyncio.TimeoutError:
+                    # No data for 2s — assume EOF or stalled, break to process buffer
+                    break
+                
+                if not data:
+                    # EOF reached
+                    break
+                    
+                buffer.extend(data)
+                
+                # If buffer gets too large, something is wrong - break to avoid memory issues
+                if len(buffer) > 1048576:  # 1 MB limit
+                    logger.warning(f"EA {ea_id}: buffer exceeded 1MB, processing available data")
+                    break
             
-            # Handle both MessagePack (with length prefix) and raw JSON
+            if not buffer:
+                return
+
+            # The EA closes after sending. Release the TCP socket before Fatman,
+            # SQLite or ZMQ work can delay this handler after the peer's FIN.
+            await self._close_ea_writer(writer)
+            
+            # Process complete buffer
             if self.config.use_msgpack and MSGPACK_AVAILABLE:
-                # Read length-prefixed messages (could be multiple in one connection)
-                buffer = data
-                while len(buffer) >= 4:
-                    data_len = int.from_bytes(buffer[:4], 'little')
-                    if len(buffer) < 4 + data_len:
+                # Length-prefixed MessagePack messages (could be multiple)
+                pos = 0
+                while pos + 4 <= len(buffer):
+                    data_len = int.from_bytes(buffer[pos:pos+4], 'little')
+                    if pos + 4 + data_len > len(buffer):
                         break  # Incomplete message
-                    msg_data = buffer[4:4+data_len]
-                    buffer = buffer[4+data_len:]
+                    msg_data = buffer[pos+4:pos+4+data_len]
+                    pos += 4 + data_len
                     
                     start_time = time.perf_counter()
                     await self._process_message(msg_data, ea_id)
@@ -878,12 +900,10 @@ class V10BridgeV11:
             else:
                 # Raw JSON — EA sends one JSON and closes
                 start_time = time.perf_counter()
-                await self._process_message(data, ea_id)
+                await self._process_message(bytes(buffer), ea_id)
                 latency_ms = (time.perf_counter() - start_time) * 1000
-
                 self.stats["messages_received"] += 1
                 self.stats["last_ea_seen"][ea_id] = time.time()
-
                 if self.metrics.enabled:
                     self.metrics.record_latency(latency_ms)
 
@@ -891,14 +911,15 @@ class V10BridgeV11:
             pass
         except asyncio.IncompleteReadError:
             pass
+        except ConnectionResetError:
+            pass  # Client disconnected abruptly
         except Exception as e:
             logger.error(f"EA {ea_id} error: {e}")
             self.stats["errors"] += 1
             if self.metrics.enabled:
                 self.metrics.record_error(type(e).__name__)
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await self._close_ea_writer(writer)
             
             # Rate-limited disconnection logging by IP (max 1 per 30s per IP)
             now = time.time()
@@ -908,6 +929,19 @@ class V10BridgeV11:
                 self._ea_disconnect_log[ea_ip] = now
             else:
                 logger.debug(f"EA disconnected: {ea_id}")
+
+    @staticmethod
+    async def _close_ea_writer(writer: asyncio.StreamWriter):
+        if not writer.is_closing():
+            writer.close()
+        try:
+            await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+        except asyncio.CancelledError:
+            writer.transport.abort()
+            raise
+        except (asyncio.TimeoutError, ConnectionError, OSError):
+            # Proactor transports can leave wait_closed pending after peer FIN.
+            writer.transport.abort()
 
     async def _process_message(self, raw_data: bytes, ea_id: str):
         start_time = time.perf_counter()

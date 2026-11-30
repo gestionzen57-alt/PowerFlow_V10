@@ -29,7 +29,7 @@ input int    BridgePort         = 31685;      // V10 Bridge TCP port
 input string BridgeHost         = "127.0.0.1";  // Bridge IP (localhost)
 
 input group "=== Timeframe & Mode ==="
-input ENUM_TIMEFRAMES Timeframe   = PERIOD_M15;  // Chart timeframe (auto if attached)
+input ENUM_TIMEFRAMES Timeframe   = PERIOD_CURRENT;  // Chart timeframe (auto if attached)
 input ENUM_MODE       Mode        = MODE_CLOSED; // Forming/Closed/Tick
 
 input group "=== SDI Indicator Settings ==="
@@ -55,12 +55,13 @@ input bool   EnableAntiDuplicate= true;
 input bool   DebugPrint         = false;
 
 input group "=== Timezone ==="
-input int    BrokerUTCOffsetHours = 3;  // Broker -> UTC offset (CHECK YOUR BROKER!)
+input bool   NormalizeTimeToUTC        = true;    // Convert timestamps to UTC
+input int    FallbackBrokerUTCOffsetHours = 2;    // Fallback when market closed/weekend
 
 input group "=== Tick Mode (M1 Only) ==="
 input int    VelocityWindowMs   = 5000;   // Rolling window for velocity (ms)
 input double MinForceDelta      = 0.05;   // Min force change to send tick
-input bool   ReplayOnInit       = true;   // Replay history on init
+input bool   ReplayOnInit       = false;  // Replay history on init
 input int    ReplayBars         = 600;    // History bars to replay
 
 //--- Constants ------------------------------------------------------+
@@ -75,6 +76,8 @@ string   g_tfName;
 string   g_lastKey = "";
 string   g_lastSig = "";
 int      g_sequence = 0;
+datetime g_lastFormingSent = 0;
+datetime g_lastClosedBarSent = 0;
 
 // Ring buffer for tick velocity (MODE_TICK)
 long     g_ringTimeMs[RING_SIZE];
@@ -90,8 +93,9 @@ int OnInit() {
    WSAStartup(0x0202, g_wsaData);
    g_symbol = (RefSymbol == "") ? Symbol() : RefSymbol;
    SymbolSelect(g_symbol, true);
-   g_tf     = (int)Timeframe;
+   g_tf     = (Timeframe == PERIOD_CURRENT) ? Period() : (int)Timeframe;
    g_tfName = TFName(g_tf);
+   g_lastClosedBarSent = 0;
 
    if(Mode == MODE_TICK && g_tf != PERIOD_M1) {
       Print("[V10 EA] WARNING: MODE_TICK requires M1 timeframe. Current: ", g_tfName);
@@ -143,6 +147,7 @@ void OnTick() {
    string sig = MakeSig(usd,gbp,eur,jpy,cad,chf,aud,nzd);
    if(EnableAntiDuplicate && IsBelowMinDelta(sig)) return;
    
+   // Raw server timestamps for MT4 calls
    datetime barTime   = iTime(g_symbol, PERIOD_M1, 0);
    datetime closeTime = barTime + PeriodSeconds(PERIOD_M1);
    datetime srvTime   = TimeCurrent();
@@ -150,11 +155,18 @@ void OnTick() {
    double op,hi,lo,cl; long vol; int spr; double spPr,bid,ask,mid;
    ReadOHLC(g_symbol, PERIOD_M1, 0, op,hi,lo,cl,vol,spr,spPr,bid,ask,mid);
    
+   // UTC-normalized timestamps for MakeSnapshotId and MakeJSON
+   int offsetSec = NormalizeTimeToUTC ? GetBrokerUTCOffsetSec() : 0;
+   datetime barTimeUtc   = barTime   - offsetSec;
+   datetime closeTimeUtc = closeTime - offsetSec;
+   datetime srvTimeUtc   = srvTime   - offsetSec;
+   datetime capTimeUtc   = srvTimeUtc;
+   
    g_sequence++;
-   string snapId = MakeSnapshotId(g_symbol, srvTime, g_sequence);
+   string snapId = MakeSnapshotId(g_symbol, srvTimeUtc, g_sequence);
    
    string json = MakeJSON(snapId, g_symbol,
-                          barTime, closeTime, srvTime, srvTime,
+                          barTimeUtc, closeTimeUtc, srvTimeUtc, capTimeUtc,
                           0, false,
                           op,hi,lo,cl,vol,spr,spPr,bid,ask,mid,
                           usd,gbp,eur,jpy,cad,chf,aud,nzd,
@@ -181,6 +193,7 @@ void ReplayHistory() {
       double usd,gbp,eur,jpy,cad,chf,aud,nzd;
       if(!ReadSDI(g_symbol, g_tf, sh, usd,gbp,eur,jpy,cad,chf,aud,nzd)) continue;
       
+      // Raw server timestamps for MT4 calls (iTime, iBarShift, etc.)
       datetime barTime   = iTime(g_symbol, g_tf, sh);
       datetime closeTime = barTime + PeriodSeconds(g_tf);
       datetime srvTime   = TimeCurrent();
@@ -191,17 +204,25 @@ void ReplayHistory() {
       bool isClosed = (sh >= 1);
       
       g_sequence++;
-      string snapId = MakeSnapshotId(g_symbol, srvTime, g_sequence);
       
-      string json = MakeJSON(snapId, g_symbol, barTime, closeTime, srvTime, srvTime,
+      // UTC-normalized timestamps for MakeSnapshotId and MakeJSON
+      int offsetSec = NormalizeTimeToUTC ? GetBrokerUTCOffsetSec() : 0;
+      datetime barTimeUtc   = barTime   - offsetSec;
+      datetime closeTimeUtc = closeTime - offsetSec;
+      datetime srvTimeUtc   = srvTime   - offsetSec;
+      datetime capTimeUtc   = srvTimeUtc;
+      
+      string snapId = MakeSnapshotId(g_symbol, g_tfName, srvTimeUtc, g_sequence);
+      
+      // Forming/Closed overload (with OHLC, volume, spread, bid/ask/mid, 8 forces)
+      string json = MakeJSON(snapId, g_symbol, g_tfName, barTimeUtc, closeTimeUtc, srvTimeUtc, capTimeUtc,
                              sh, isClosed,
                              op,hi,lo,cl,vol,spr,spPr,bid,ask,mid,
-                             usd,gbp,eur,jpy,cad,chf,aud,nzd,
-                             0,0,0,0,0,0,0,0, 0);
+                             usd,gbp,eur,jpy,cad,chf,aud,nzd);
       
       if(SendToPython(json)) sent++;
       Sleep(5);
-      if(sent % 100 == 0) Print("[V10 EA REPLAY] ...", sent, "/", bars);
+      if(sent > 0 && sent % 100 == 0) Print("[V10 EA REPLAY] ...", sent, "/", bars);
    }
    Print("[V10 EA REPLAY] Done | ", sent, " snapshots sent");
 }
@@ -215,9 +236,15 @@ void RunShift(int shift) {
    double usd,gbp,eur,jpy,cad,chf,aud,nzd;
    if(!ReadSDI(g_symbol, g_tf, shift, usd,gbp,eur,jpy,cad,chf,aud,nzd)) return;
    
+   // Raw server timestamps for MT4 calls (iTime, iBarShift, new bar detection)
    datetime barTime   = iTime(g_symbol, g_tf, shift);
    datetime closeTime = barTime + PeriodSeconds(g_tf);
    datetime srvTime   = TimeCurrent(); datetime capTime = srvTime;
+   
+   // MODE_CLOSED: send only ONCE per closed bar (raw barTime is immutable)
+   if(shift == 1) {
+      if(barTime == g_lastClosedBarSent) return;
+   }
    
    double op,hi,lo,cl; long vol; int spr; double spPr,bid,ask,mid;
    ReadOHLC(g_symbol, g_tf, shift, op,hi,lo,cl,vol,spr,spPr,bid,ask,mid);
@@ -226,17 +253,30 @@ void RunShift(int shift) {
    string sig = MakeSig(g_tf, barTime, usd,gbp,eur,jpy,cad,chf,aud,nzd, op,hi,lo,cl,vol);
    bool isClosed = (shift >= 1);
    
-   if(EnableAntiDuplicate && shift == 1 && IsDuplicate(key, sig)) return;
+   // Anti-duplicate: extend to shift==0 (forming) with 30s heartbeat
+   if(EnableAntiDuplicate && IsDuplicate(key, sig)) {
+      if(shift == 0 && (TimeLocal() - g_lastFormingSent) < 30) return;
+   }
    
    g_sequence++;
-   string snapId = MakeSnapshotId(g_symbol, g_tfName, srvTime, g_sequence);
    
-   string json = MakeJSON(snapId, g_symbol, g_tfName, barTime, closeTime, srvTime, capTime,
+   // UTC-normalized timestamps for MakeSnapshotId and MakeJSON
+   int offsetSec = NormalizeTimeToUTC ? GetBrokerUTCOffsetSec() : 0;
+   datetime barTimeUtc   = barTime   - offsetSec;
+   datetime closeTimeUtc = closeTime - offsetSec;
+   datetime srvTimeUtc   = srvTime   - offsetSec;
+   datetime capTimeUtc   = capTime   - offsetSec;
+   
+   string snapId = MakeSnapshotId(g_symbol, g_tfName, srvTimeUtc, g_sequence);
+   
+   string json = MakeJSON(snapId, g_symbol, g_tfName, barTimeUtc, closeTimeUtc, srvTimeUtc, capTimeUtc,
                           shift, isClosed, op,hi,lo,cl,vol,spr,spPr,bid,ask,mid,
                           usd,gbp,eur,jpy,cad,chf,aud,nzd);
    
    if(SendToPython(json)) {
-      if(shift == 1) Remember(key, sig);
+      if(shift == 0 || shift == 1) Remember(key, sig);
+      if(shift == 0) g_lastFormingSent = TimeLocal();
+      if(shift == 1) g_lastClosedBarSent = barTime;  // Update only on success
       if(DebugPrint) Print("[V10 EA] Sent | ", g_symbol, " ", g_tfName, " shift=", shift, " bar=", TimeToString(barTime, TIME_MINUTES));
    }
 }
@@ -271,10 +311,10 @@ void ReadOHLC(string sym, int tf, int shift,
    lo  = IncludeOHLC ? iLow(sym, tf, shift)   : 0.0;
    cl  = IncludeOHLC ? iClose(sym, tf, shift) : 0.0;
    vol = IncludeTickVolume ? iVolume(sym, tf, shift) : 0;
-   spr  = IncludeSpread ? (int)MarketInfo(_Symbol, MODE_SPREAD) : 0;
-   spPr = spr * MarketInfo(_Symbol, MODE_POINT);
-   bid  = IncludeBidAsk ? MarketInfo(_Symbol, MODE_BID) : 0.0;
-   ask  = IncludeBidAsk ? MarketInfo(_Symbol, MODE_ASK) : 0.0;
+   spr  = IncludeSpread ? (int)MarketInfo(sym, MODE_SPREAD) : 0;
+   spPr = spr * MarketInfo(sym, MODE_POINT);
+   bid  = IncludeBidAsk ? MarketInfo(sym, MODE_BID) : 0.0;
+   ask  = IncludeBidAsk ? MarketInfo(sym, MODE_ASK) : 0.0;
    mid  = (bid > 0 && ask > 0) ? (bid + ask) / 2.0 : 0.0;
 }
 
@@ -450,11 +490,33 @@ string MakeSnapshotId(string sym, datetime t, int seq) {
    return StringFormat("v10-%s-M1-%d-%06d", sym, (int)t, seq);
 }
 
+//+------------------------------------------------------------------+
+//| BROKER UTC OFFSET (dynamic, DST-aware, weekend-safe)             |
+//+------------------------------------------------------------------+
+int GetBrokerUTCOffsetSec() {
+   // rawDiff = TimeCurrent() - TimeGMT() in seconds
+   long rawDiff = (long)TimeCurrent() - (long)TimeGMT();
+   
+   static int s_cachedOffsetSec = 0;
+   static bool s_hasCachedOffset = false;
+   
+   // Market open: rawDiff between -12h (-43200) and +14h (+50400)
+   if(rawDiff >= -43200 && rawDiff <= 50400) {
+      // Round to nearest half-hour (1800s)
+      s_cachedOffsetSec = (int)(MathRound((double)rawDiff / 1800.0) * 1800.0);
+      s_hasCachedOffset = true;
+      return s_cachedOffsetSec;
+   }
+   
+   // Market closed / weekend: use cached or fallback
+   return s_hasCachedOffset ? s_cachedOffsetSec : (FallbackBrokerUTCOffsetHours * 3600);
+}
+
 string ToISO8601UTC(datetime t) {
-   datetime u = t - BrokerUTCOffsetHours * 3600;
+   // t MUST already be UTC (caller guarantees). No offset subtraction here.
    return StringFormat("%04d-%02d-%02dT%02d:%02d:%02d.000Z",
-                       TimeYear(u), TimeMonth(u), TimeDay(u),
-                       TimeHour(u), TimeMinute(u), TimeSeconds(u));
+                       TimeYear(t), TimeMonth(t), TimeDay(t),
+                       TimeHour(t), TimeMinute(t), TimeSeconds(t));
 }
 
 string TFName(int tf) {
@@ -538,7 +600,12 @@ bool ParseSig(string sig, double& out[]) {
 void Remember(string sig) { g_lastSig = sig; }
 
 long GetTickCount64Safe() {
-   return (long)GetTickCount();
+   static uint s_lastTick = 0;
+   static long s_wrapOffset = 0;
+   uint now = GetTickCount();
+   if(now < s_lastTick) s_wrapOffset += 4294967296;
+   s_lastTick = now;
+   return s_wrapOffset + (long)now;
 }
 
 //+------------------------------------------------------------------+

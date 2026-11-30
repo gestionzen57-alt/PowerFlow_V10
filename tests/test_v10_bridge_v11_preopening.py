@@ -10,7 +10,6 @@ import json
 import os
 import sqlite3
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -28,11 +27,26 @@ from v10_fatman_v21 import Bar, CurrencyForce, ForcesSnapshot, FatmanFactoryV21 
 from v10_init_dbs import create_forming_db, create_closed_db, create_ticks_db
 
 
+@pytest.fixture(autouse=True)
+def protect_production_databases(monkeypatch, tmp_path):
+    """Fail any test that tries to open a SQLite database in production data/."""
+    production_data = (Path(__file__).resolve().parents[1] / "data").resolve()
+    original_connect = sqlite3.connect
+
+    def guarded_connect(database, *args, **kwargs):
+        if isinstance(database, (str, Path)) and database != ":memory:":
+            path = Path(database).resolve()
+            if path == production_data or production_data in path.parents:
+                raise AssertionError(f"Test attempted production SQLite access: {path}")
+        return original_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", guarded_connect)
+
+
 @pytest.fixture
-def temp_db_dir():
-    """Create temporary directory for test databases."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        yield Path(tmpdir)
+def temp_db_dir(tmp_path):
+    """Keep all test databases under pytest's isolated temp directory."""
+    return tmp_path
 
 
 @pytest.fixture
@@ -409,3 +423,80 @@ def test_cortex_observe_only_preserves_tf_identity():
     asyncio.run(CortexLive._make_decision(cortex, "h1", 1800000000))
     CortexLive._execute_paper_trade(cortex, "test", "GBPUSD", "h1", "BUY",
                                    0.01, 20, 40, 1800000000, 0.9, {})
+
+
+class TestBridgeSocketCleanup:
+    """Test TCP socket cleanup to eliminate CLOSE_WAIT accumulation."""
+
+    @pytest.mark.asyncio
+    async def test_50_rapid_connections_no_leak(self, bridge_config):
+        """Open and close 50 rapid TCP connections, verify all processed and no leaks."""
+        from v10_init_dbs import create_forming_db, create_closed_db, create_ticks_db
+        create_forming_db(bridge_config.db_forming_path)
+        create_closed_db(bridge_config.db_closed_path)
+        create_ticks_db(bridge_config.db_ticks_path)
+        
+        # Use separate ports for test to avoid conflicts
+        test_tcp_port = 31686
+        test_zmq_port = 5556
+        bridge_config.tcp_port = test_tcp_port
+        bridge_config.zmq_pub_port = test_zmq_port
+        
+        bridge = V10BridgeV11(bridge_config)
+        
+        # Start bridge server in background
+        server_task = asyncio.create_task(bridge.start())
+        
+        # Give server time to start
+        await asyncio.sleep(0.5)
+        
+        try:
+            received_count = 0
+            
+            # Send 50 rapid connections
+            for i in range(50):
+                reader, writer = await asyncio.open_connection(
+                    bridge_config.tcp_host, bridge_config.tcp_port
+                )
+                
+                msg = make_test_msg("m1", is_forming=True, bar_time=1800000000 + i)
+                writer.write(json.dumps(msg).encode())
+                await writer.drain()
+                
+                # Close connection immediately (simulates EA behavior)
+                writer.close()
+                await writer.wait_closed()
+                
+                # Small delay to allow processing
+                await asyncio.sleep(0.01)
+            
+            # Give time for all messages to be processed
+            await asyncio.sleep(1.0)
+            
+            # Verify all messages were received
+            assert bridge.stats["messages_received"] == 50, \
+                f"Expected 50 messages, got {bridge.stats['messages_received']}"
+            
+            # Verify DB writes
+            bridge.db.commit()
+            
+            conn_forming = sqlite3.connect(bridge_config.db_forming_path)
+            count = conn_forming.execute("SELECT COUNT(*) FROM forming_m1 WHERE symbol=?", ("GBPUSD",)).fetchone()[0]
+            conn_forming.close()
+            
+            assert count == 50, f"Expected 50 DB rows, got {count}"
+            
+            # Verify no pending asyncio tasks related to client handlers
+            # (tasks should be cleaned up after each connection)
+            all_tasks = [t for t in asyncio.all_tasks() if not t.done()]
+            # Only the server_task should remain
+            client_tasks = [t for t in all_tasks if "handle_ea" in str(t) or "_handle_ea" in str(t)]
+            assert len(client_tasks) == 0, f"Leaked client handler tasks: {len(client_tasks)}"
+            
+        finally:
+            bridge.stop()
+            server_task.cancel()
+            try:
+                await server_task
+            except asyncio.CancelledError:
+                pass

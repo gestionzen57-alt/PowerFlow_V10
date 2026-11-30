@@ -1,4 +1,4 @@
-# STATE.md — PowerFlow V10 État Système (2026-11-28 23:00 UTC)
+# STATE.md — PowerFlow V10 État Système (2026-11-30)
 
 > **État consolidé pré-déploiement Lundi 2026-11-30 08:00 UTC**
 > **Doctrine** : R1-R10 Plein Potentiel — Zéro restriction sauf R10
@@ -12,10 +12,10 @@
 | **Bridge V10** | v10.0.0 | ✅ RUNNING | Port 31685 + ZMQ 5555, 8 EAs max |
 | **Fatman Engine** | v2.0.0 | ✅ TESTÉ | 8 TFs × 8 devises, warmup 600 barres |
 | **Fatman v2.1** | v2.1.0 | ✅ CRÉÉ | `core/v10/v10_fatman_v21.py` (Kalman, QForest, HMM+PELT, XGBoost) |
-| **Bridge v1.1** | v1.1.0 | ✅ CRÉÉ + CORRIGÉ | `core/v10/v10_bridge_v11.py` (MsgPack, SHM, OTEL, HotReload) — **Logging nettoyé: rate-limit 30s/IP** |
+| **Bridge v1.1** | v1.1.0 | ✅ VERROUILLÉ | `core/v10/v10_bridge_v11.py` ; fermeture TCP avant traitement, `CLOSE_WAIT=0` sur :31685 |
 | **Cortex Live** | v1.0.0 | ✅ CRÉÉ | `core/v10/v10_cortex_live.py` (CoT, Multi-strat, Bayesian, Kelly) |
 | **Learning Loop** | v2.1.0 | ✅ CRÉÉ | `core/v10/v10_learning_loop_v21.py` (Behavior Registry, Thompson, NSGA-III) |
-| **EA V10** | v10.0.0 | ✅ COMPILÉ | `ea/V10_EA.ex4` 44.8 KB, 0E/0W |
+| **EA V10** | v10.0.0 | ✅ VERROUILLÉ | `ea/V10_EA.ex4` 47 628 octets, compilé après la source ; `MODE_CLOSED` envoyé une fois par barre clôturée, UTC normalisé une seule fois |
 | **DBs V10** | schema v1.0 | ✅ CRÉÉES | 3 DBs SQLite/WAL + partitions |
 | **Backfill V9→V10** | - | ✅ 8,233 bars | 93% dedup, bit-perfect, gaps annotés |
 | **Tests** | - | ✅ 1403/1403 | 0 failed, 3 skipped |
@@ -64,7 +64,8 @@ IncludeBidAsk      = true
 IncludeTickVolume  = true
 EnableAntiDuplicate= true
 DebugPrint         = false
-BrokerUTCOffsetHours = 3
+NormalizeTimeToUTC = true
+FallbackBrokerUTCOffsetHours = 2
 VelocityWindowMs   = 5000
 MinForceDelta      = 0.05
 ReplayOnInit       = false
@@ -254,13 +255,17 @@ python scripts/v10_health_check.py
 git rev-parse HEAD
 # HEAD final : résultat de git rev-parse HEAD après intégration et publication (référence dynamique ; un commit ne peut contenir son propre SHA)
 
-# EA
+# EA source
+sha256sum ea/V10_EA.mq4
+# dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c
+
+# EA compilé
 sha256sum ea/V10_EA.ex4
-# 2ffab2884a9b235eb4e4cd07caf3fb27ca54a3a7cb0d304e8bdb88df55dc8f2a
+# 80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f
 
 # Bridge
 sha256sum core/v10/v10_bridge_v11.py
-# 7b03b850dc945f20e6c9532566ce4c8976df2fcd903063b8af644f569bc86304
+# 81edc0cc516207ec57854c32e23bf378d3c51fefdcd98ea042d53f9eb03fbbb4
 ```
 
 ---
@@ -283,3 +288,9 @@ Prochain geste : recette réelle MT4 → Bridge → DB → Cortex après ouvertu
 ## Lot CPU/IO — 2026-11-29
 
 Bridge : flush SQLite 1000 ms, file disque désactivée par défaut, commit conditionné par `_dirty`. Cortex : réception ZMQ passive. Tests ciblés : 29 passed. SHA-256 Bridge ci-dessus calculé sur les octets locaux du lot CPU/IO.
+
+## Validation finale EA / Bridge — 2026-11-30
+
+R9 : les trois SHA-256 ci-dessus ont été recalculés sur les octets locaux. L'EX4 est daté 30 s après le MQ4. `ToISO8601UTC` formate une valeur déjà convertie ; l'offset broker est soustrait une seule fois dans les appels. `g_lastClosedBarSent` marque une barre clôturée seulement après envoi réussi.
+
+Live : `CLOSE_WAIT=0` sur :31685 ; test ciblé `10 passed` ; health check `--require-live` : code 0 avec `PYTHONUTF8=1`. Le health check affiche encore des retards négatifs M1/M5 dans les DB ; vérifier l'EA effectivement chargé dans MT4 avant de conclure à une normalisation UTC live de bout en bout.
