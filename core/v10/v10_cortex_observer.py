@@ -13,15 +13,26 @@ import math
 import os
 import threading
 import time
+from bisect import bisect_right
 from collections import defaultdict, deque
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass, field, fields
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from hashlib import blake2b
+from itertools import groupby
+from numbers import Integral, Real
 from pathlib import Path
-from numbers import Real
+from statistics import median
+from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
+CURRENCIES = ("usd", "eur", "gbp", "jpy", "cad", "chf", "aud", "nzd")
+CURRENCY_SET = frozenset(CURRENCIES)
+LEVEL_CURRENCIES = ("gbp", "usd")
+TF_SECONDS = dict(m1=60, m5=300, m15=900, m30=1800, h1=3600, h4=14400, d1=86400, w1=604800)
+LONDON = "Europe/London"
+NEW_YORK = "America/New_York"
+
 
 def observer_output_dir():
     return os.environ.get("V10_CORTEX_OUTPUT_DIR") or str(Path(__file__).resolve().parents[2] / "exports" / "cortex_observer")
@@ -39,18 +50,128 @@ def finite_number(value):
 
 
 def valid_bar_time(value):
-    return finite_number(value) and 0 < value < 100_000_000_000 and value == int(value)
+    return isinstance(value, Integral) and not isinstance(value, bool) and 0 < value < 100_000_000_000
 
 
-def validate_json_numbers(value):
-    if isinstance(value, dict):
-        for item in value.values():
-            validate_json_numbers(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            validate_json_numbers(item)
-    elif isinstance(value, Real) and not isinstance(value, bool) and not math.isfinite(value):
-        raise ValueError("Non-finite context number")
+@lru_cache(maxsize=256)
+def _ewma_weights(length, decay):
+    weights = tuple(decay ** age for age in range(length - 1, -1, -1))
+    total = math.fsum(weights)
+    effective = total ** 2 / math.fsum(weight ** 2 for weight in weights)
+    return weights, total, effective
+
+
+def _ewma_quantiles(values, qs, decay, min_effective, *, validate=False):
+    """Interpolate the weighted CDF at the centers of the sample weights."""
+    if not len(values) or not 0 < decay < 1:
+        return None
+    if validate and not all(finite_number(value) for value in values):
+        return None
+    weights, total, effective = _ewma_weights(len(values), decay)
+    if effective + 1e-12 < min_effective:
+        return None
+    # Give tied values symmetric endpoints without shrinking the plateau.
+    pairs = sorted(zip(values, weights), key=lambda pair: pair[0])
+    positions, sorted_values = [], []
+    cumulative = 0.0
+    for value, group in groupby(pairs, key=lambda pair: pair[0]):
+        group_weights = [weight for _, weight in group if weight]
+        weight = math.fsum(group_weights)
+        if weight:
+            edge = 0.5 * weight / len(group_weights)
+            positions.append((cumulative + edge) / total)
+            sorted_values.append(float(value))
+            if len(group_weights) > 1:
+                positions.append((cumulative + weight - edge) / total)
+                sorted_values.append(float(value))
+            cumulative += weight
+
+    result = []
+    for q in qs:
+        index = bisect_right(positions, q)
+        if index == 0:
+            result.append(sorted_values[0])
+        elif index == len(positions):
+            result.append(sorted_values[-1])
+        else:
+            fraction = (q - positions[index - 1]) / (positions[index] - positions[index - 1])
+            result.append((1 - fraction) * sorted_values[index - 1] + fraction * sorted_values[index])
+    return tuple(result)
+
+
+def ewma_quantile(values: List[float], q: float, decay: float = 0.94,
+                  min_effective: float = 10.0) -> Optional[float]:
+    """Weighted sample quantile, requiring ten effective observations by default."""
+    if not finite_number(q) or not 0 < q < 1 or not finite_number(min_effective) or min_effective < 1:
+        return None
+    result = _ewma_quantiles(values, (q,), decay, min_effective, validate=True)
+    return result[0] if result is not None else None
+
+
+def compute_ilr_balances(forces: Dict[str, float], eps: float = 1.0) -> Dict[str, float]:
+    """Four orthogonal SBP contrasts of eight regularized SDI scores.
+
+    The symmetric log-ratio around neutral 50 assigns opposite scores to x
+    and 100-x. Three within-group contrasts (carry and funding) are omitted.
+    """
+    if not finite_number(eps) or not 1 <= eps < 50:
+        raise ValueError("ILR floor must be in [1, 50)")
+    if any(c not in forces or not finite_number(forces[c]) or not 0 <= forces[c] <= 100
+           for c in CURRENCIES):
+        raise ValueError("ILR requires eight finite lowercase SDI scores in [0, 100]")
+    scores = {
+        c: 0.5 * math.log(max(forces[c], eps) / max(100 - forces[c], eps))
+        for c in CURRENCIES
+    }
+
+    def balance(left, right):
+        mean_left = math.fsum(scores[c] for c in left) / len(left)
+        mean_right = math.fsum(scores[c] for c in right) / len(right)
+        scale = math.sqrt(len(left) * len(right) / (len(left) + len(right)))
+        return round(scale * (mean_left - mean_right), 4)
+
+    carry = ("aud", "nzd", "cad")
+    funding = ("jpy", "chf")
+    european = ("gbp", "eur")
+    return {
+        "usd_vs_g7": balance(("usd",), european + carry + funding),
+        "gbp_eur_vs_rest": balance(european, carry + funding),
+        "carry_vs_funding": balance(carry, funding),
+        "gbp_vs_eur": balance(("gbp",), ("eur",)),
+    }
+
+
+def compute_basket_dispersion(forces: Dict[str, float], exclude_usd: bool = False) -> float:
+    """
+    Population standard deviation of 8 (or 7 excl USD) currency forces.
+    Returns dispersion rounded to 2 decimals.
+    """
+    currencies = ["eur", "gbp", "jpy", "cad", "chf", "aud", "nzd"] if exclude_usd else \
+                 ["usd", "eur", "gbp", "jpy", "cad", "chf", "aud", "nzd"]
+    values = [forces[c] for c in currencies]
+    if not values:
+        return 0.0
+    mean = sum(values) / len(values)
+    var = sum((v - mean) ** 2 for v in values) / len(values)  # population variance
+    return round(math.sqrt(var), 2)
+
+
+def count_basket_node_ex_usd(forces: Dict[str, float], threshold: float = 4.0) -> int:
+    """Count the largest non-USD cluster spanning strictly less than threshold."""
+    return len(_non_usd_cluster(forces, threshold))
+
+
+def _non_usd_cluster(forces, threshold):
+    values = {c.lower(): value for c, value in forces.items() if c.lower() in CURRENCIES}
+    ordered = sorted((value, c) for c, value in values.items() if c != "usd")
+    best = []
+    left = 0
+    for right, (value, _) in enumerate(ordered):
+        while left < right and value - ordered[left][0] >= threshold:
+            left += 1
+        if right - left + 1 > len(best):
+            best = ordered[left:right + 1]
+    return best
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -80,7 +201,7 @@ class ObserverConfig:
 
     # JSONL output with rotation
     output_dir: str = field(default_factory=observer_output_dir)
-    jsonl_max_size_mb: int = 10
+    jsonl_max_size_mb: float = 10
     jsonl_daily_rotation: bool = True
 
     # Logging
@@ -89,12 +210,36 @@ class ObserverConfig:
     # Observe only flag
     observe_only: bool = True
 
+    # ─── Acquis #1: Simplex/ILR Geometry ───
+    # Multi-currency TFs (>= M15) for simplex calculations
+    multi_currency_tfs: List[str] = field(default_factory=lambda: ["m15", "m30", "h1", "h4", "d1", "w1"])
+    # ILR safe floor to avoid log(0)
+    ilr_eps: float = 1.0
+
+    # ─── Acquis #2: Hourly UTC Deseasonalized Quantiles ───
+    # Minimum prior samples per London market slot before using seasonal quantiles
+    min_hourly_samples: int = 15
+    # Capacity per slot is this many observations times nominal bars per slot.
+    hourly_bucket_days: int = 60
+
+    # ─── Acquis #3: EWMA Quantiles + Velocity ───
+    # EWMA decay factor for quantile estimation (0.94 = half-life ~11 bars)
+    ewma_decay: float = 0.94
+    # Max length for velocity/delta history
+    velocity_maxlen: int = 200
+    ewma_min_effective: float = 10.0
+    domino_min_bars: int = 10
+
+    # ─── Acquis #5: Epps Boundary ───
+    # TFs below this are considered noisy (Epps effect) and get multi-currency disabled
+    epps_filter_tfs: List[str] = field(default_factory=lambda: ["m1", "m5"])
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # DATA STRUCTURES
 # ──────────────────────────────────────────────────────────────────────────────
 
-@dataclass
+@dataclass(slots=True)
 class ObserverContext:
     """Single observable context detected at bar close."""
     timestamp: str                    # ISO UTC
@@ -113,39 +258,110 @@ class ObserverContext:
 
     # Core metrics
     g_u: float = 0.0              # GBP - USD force delta
-    e_g: float = 0.0              # EUR - GBP force delta
-    sum8: float = 0.0             # sum of 8 currency forces
+    e_g: Optional[float] = None              # EUR - GBP force delta
+    sum8: Optional[float] = None             # sum of 8 currency forces
     tick_volume: int = 0
+
+    # ─── Acquis #1: Simplex/ILR Geometry ───
+    basket_dispersion_all: Optional[float] = None         # pop std of 8 forces
+    basket_dispersion_ex_usd: Optional[float] = None      # pop std of 7 forces excl USD
+    basket_node_ex_usd: Optional[int] = None              # non-USD currencies in < 4pts
+    ilr_balances: Optional[Dict[str, float]] = None       # Four regularized SBP balances
+
+    # ─── Acquis #2: Hourly UTC Deseasonalized Quantiles ───
+    quantile_mode: Optional[str] = None                   # "hourly_utc" | "global_fallback" | "insufficient"
+    hour_utc: Optional[int] = None                        # 0..23 of the closed bar
+
+    market_hour_slot: Optional[int] = None                # London hour (H4: slot start)
+
+    # ─── Acquis #3: EWMA Quantiles + Velocity ───
+    velocity_extreme: Optional[Dict[str, Optional[str]]] = None     # {delta_gbp, delta_usd, delta_gu} -> "high"/"low"/"normal"/None
+    level_tail_persistence: Optional[Dict[str, int]] = None  # {gbp, usd} -> consecutive bars at P90/P10
+
+    # ─── Acquis #5: Epps Boundary ───
+    epps_filtered: bool = False                           # True for M1/M5 (noisy TFs)
 
     # Metadata
     fatman_version: str = ""
-    observer_version: str = "v1.0.0"
+    observer_version: str = "v2.0.0"
 
     sum8_out_of_range: bool = False
 
     def to_json(self) -> str:
-        for value in (self.bar_close, self.g_u, self.e_g, self.sum8, self.tick_volume):
-            if not finite_number(value):
-                raise ValueError("Invalid context metric")
-        if not valid_bar_time(self.bar_time):
-            raise ValueError("Invalid bar_time")
-        payload = asdict(self)
-        validate_json_numbers(payload)
-        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        return json.dumps(
+            {item.name: getattr(self, item.name) for item in fields(self)},
+            separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+        )
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# MACRO TAG CACHE (mtime-based reload)
+# MACRO TAG CACHE (throttled content polling)
 # ──────────────────────────────────────────────────────────────────────────────
+
+@lru_cache(maxsize=1)
+def _warn_missing_market_zones():
+    logging.warning("Zones IANA indisponibles, calendrier DST de secours actif")
+
+
+@lru_cache(maxsize=2)
+def _market_zone(name):
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        _warn_missing_market_zones()
+        return None
+
+
+@lru_cache(maxsize=32)
+def _dst_utc_bounds(year, zone):
+    # Modern EU rules (since 1996) and US rules (since 2007).
+    def sunday_on_or_after(month, day, hour):
+        dt = datetime(year, month, day, hour, tzinfo=timezone.utc)
+        return dt + timedelta(days=(6 - dt.weekday()) % 7)
+
+    if zone == LONDON:
+        return sunday_on_or_after(3, 25, 1), sunday_on_or_after(10, 25, 1)
+    return sunday_on_or_after(3, 8, 7), sunday_on_or_after(11, 1, 6)
+
+
+def _market_time(utc, zone):
+    tz = _market_zone(zone)
+    if tz is None:
+        start, end = _dst_utc_bounds(utc.year, zone)
+        offset = (0 if zone == LONDON else -5) + int(start <= utc < end)
+        tz = timezone(timedelta(hours=offset))
+    return utc.astimezone(tz)
+
+
+def _index_intervals(intervals):
+    starts, ends = [], []
+    for start, end in sorted(intervals):
+        starts.append(start)
+        ends.append(max(ends[-1], end) if ends else end)
+    return starts, ends
+
+
+def _in_intervals(index, stamp):
+    starts, ends = index
+    i = bisect_right(starts, stamp) - 1
+    return i >= 0 and stamp <= ends[i]
+
 
 class MacroTagCache:
-    """Loads news ledger with mtime-based hot reload, tolerant to missing/corrupt files."""
+    """Indexed ledger snapshot with throttled reload and last-good retention."""
 
-    def __init__(self, ledger_path: str, window_min: int = 15):
+    TAGS = ("TIER1", "WMR_FIX", "ROLLOVER")
+
+    def __init__(self, ledger_path: str, window_min: int = 15, poll_sec: float = 5.0):
         self.ledger_path = Path(ledger_path)
         self.window_sec = window_min * 60
-        self._cache: List[Dict[str, Any]] = []
+        self.poll_sec = poll_sec
+        self._intervals = {tag: ((), ()) for tag in self.TAGS}
+        self._coverage = {tag: ((), ()) for tag in self.TAGS[1:]}
         self._signature = None
+        self._next_poll = 0.0
+        self._last_error = None
+        self.reload_errors = 0
         self._lock = threading.RLock()
 
     @staticmethod
@@ -153,77 +369,92 @@ class MacroTagCache:
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
         return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
-    def _reload_if_needed(self) -> None:
-        # Publish only a complete valid snapshot; failures retain the last good one.
-        with self._lock:
+    def _build_index(self, events):
+        intervals = {tag: [] for tag in self.TAGS}
+        coverage = {tag: [] for tag in self.TAGS[1:]}
+        for event in events:
             try:
-                stat = self.ledger_path.stat()
-                signature = (stat.st_mtime_ns, stat.st_size)
-                if signature == self._signature:
-                    return
-                data = json.loads(self.ledger_path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    data = data.get("events")
-                if not isinstance(data, list) or not all(isinstance(e, dict) for e in data):
-                    return
-                self._cache = data
-                self._signature = signature
-            except (ValueError, UnicodeError, OSError):
+                dt = self._parse_utc(event.get("event_utc", ""))
+                stamp = dt.timestamp()
+                start, end = stamp - self.window_sec, stamp + self.window_sec
+                if event.get("source") == "fixed_window":
+                    title = str(event.get("title", "")).upper()
+                    tag = "WMR_FIX" if "WMR" in title else "ROLLOVER" if "ROLLOVER" in title else None
+                    if tag is None:
+                        continue
+                    first_day = last_day = dt.date().toordinal()
+                    try:
+                        end_dt = self._parse_utc(event.get("window_end_utc", ""))
+                        if end_dt >= dt:
+                            start, end = stamp, end_dt.timestamp()
+                            last_day = end_dt.date().toordinal()
+                    except (ValueError, TypeError, AttributeError, OverflowError):
+                        pass
+                    coverage[tag].append((first_day, last_day))
+                elif str(event.get("impact", "")).lower() == "high":
+                    tag = "TIER1"
+                else:
+                    continue
+                intervals[tag].append((start, end))
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                continue
+        return (
+            {tag: _index_intervals(entries) for tag, entries in intervals.items()},
+            {tag: _index_intervals(entries) for tag, entries in coverage.items()},
+        )
+
+    def _reload_if_needed(self) -> None:
+        now = time.monotonic()
+        if now < self._next_poll:
+            return
+        self._next_poll = now + self.poll_sec
+        signature = None
+        try:
+            raw = self.ledger_path.read_bytes()
+            # A fingerprint also detects in-place edits with unchanged Windows metadata.
+            signature = blake2b(raw, digest_size=16).digest()
+            if signature == self._signature:
+                self._last_error = None
                 return
+            data = json.loads(raw.decode("utf-8"))
+            if isinstance(data, dict):
+                data = data.get("events")
+            if not isinstance(data, list) or not all(isinstance(e, dict) for e in data):
+                raise ValueError("Invalid events list")
+            self._intervals, self._coverage = self._build_index(data)
+            self._signature = signature
+            self._last_error = None
+        except (ValueError, OSError) as exc:
+            self.reload_errors += 1
+            error = (signature, type(exc), str(exc))
+            if error != self._last_error:
+                logging.warning("Ledger Cortex %s : %s", self.ledger_path, exc)
+                self._last_error = error
 
     def get_macro_tag(self, bar_time: int) -> Optional[str]:
         if not valid_bar_time(bar_time):
             return None
-        self._reload_if_needed()
-        bar_dt = datetime.fromtimestamp(bar_time, tz=timezone.utc)
-        tags = set()
-        fixed_coverage = set()
         with self._lock:
-            events = list(self._cache)
-        for event in events:
-            try:
-                ev_time = self._parse_utc(event.get("event_utc", ""))
-                title = str(event.get("title", "")).upper()
-                if event.get("source") == "fixed_window":
-                    tag = "WMR_FIX" if "WMR" in title else "ROLLOVER" if "ROLLOVER" in title else None
-                    if not tag:
-                        continue
-                    try:
-                        end = self._parse_utc(event.get("window_end_utc", ""))
-                        if end < ev_time:
-                            raise ValueError("Reversed window")
-                    except (ValueError, TypeError, AttributeError):
-                        end = None
-                    if end is not None:
-                        if ev_time.date() <= bar_dt.date() <= end.date():
-                            fixed_coverage.add(tag)
-                        matches = ev_time <= bar_dt <= end
-                    else:
-                        matches = abs((bar_dt - ev_time).total_seconds()) <= self.window_sec
-                        if ev_time.date() == bar_dt.date():
-                            fixed_coverage.add(tag)
-                    if matches:
-                        tags.add(tag)
-                elif str(event.get("impact", "")).lower() == "high":
-                    if abs((bar_dt - ev_time).total_seconds()) <= self.window_sec:
-                        tags.add("TIER1")
-            except (ValueError, TypeError, AttributeError, OverflowError):
-                continue
-        # Fallback for missing/stale fixed windows, using each market's local clock.
+            self._reload_if_needed()
+            intervals, coverage = self._intervals, self._coverage
+        if _in_intervals(intervals["TIER1"], bar_time):
+            return "TIER1"
+        utc = datetime.fromtimestamp(int(bar_time), tz=timezone.utc)
+        day = utc.date().toordinal()
         for tag, zone, start, end in (
-            ("WMR_FIX", "Europe/London", 15*60+45, 16*60+5),
-            ("ROLLOVER", "America/New_York", 16*60, 18*60),
+            ("WMR_FIX", LONDON, 15*3600+45*60, 16*3600+5*60),
+            ("ROLLOVER", NEW_YORK, 16*3600, 18*3600),
         ):
-            if tag in fixed_coverage:
+            if _in_intervals(intervals[tag], bar_time):
+                return tag
+            if _in_intervals(coverage[tag], day):
                 continue
-            try:
-                local = bar_dt.astimezone(ZoneInfo(zone))
-            except ZoneInfoNotFoundError:
-                continue
-            minute = local.hour * 60 + local.minute + (local.second + local.microsecond / 1e6) / 60
-            if local.weekday() < 5 and start <= minute <= end:
-                tags.add(tag)
-        return next((tag for tag in ("TIER1", "WMR_FIX", "ROLLOVER") if tag in tags), None)
+            local = _market_time(utc, zone)
+            second = local.hour * 3600 + local.minute * 60 + local.second
+            weekday = local.weekday()
+            if (weekday < 5 or (tag == "ROLLOVER" and weekday == 6)) and start <= second <= end:
+                return tag
+        return None
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -231,59 +462,82 @@ class MacroTagCache:
 # ──────────────────────────────────────────────────────────────────────────────
 
 class RotatingJsonlWriter:
-    """Thread-safe JSONL writer with daily and size-based rotation."""
+    """Thread-safe JSONL append with a persistent, explicitly flushed handle."""
 
-    def __init__(self, output_dir: str, max_size_mb: int = 10, daily_rotation: bool = True):
+    def __init__(self, output_dir: str, max_size_mb: float = 10, daily_rotation: bool = True):
         self.output_dir = Path(output_dir)
         if not finite_number(max_size_mb) or max_size_mb <= 0:
             raise ValueError("JSONL size limit must be positive and finite")
         self.max_size = max_size_mb * 1024 * 1024
         self.daily_rotation = daily_rotation
-        self._current_file: Optional[Path] = None
-        self._current_size: int = 0
-        self._current_date: str = ""
+        self._current_file = None
+        self._current_size = 0
+        self._current_date = None
+        self._stream = None
         self._lock = threading.RLock()
 
-    def _get_target_file(self) -> Path:
-        today = datetime.now(timezone.utc).strftime("%Y%m%d")
-        return self.output_dir / f"cortex_observer_{today}.jsonl"
+    def _rotate_if_needed(self, incoming_size):
+        today = datetime.now(timezone.utc).strftime("%Y%m%d") if self.daily_rotation else ""
+        if self._current_file is None or today != self._current_date:
+            self.close()
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            stem = f"cortex_observer_{today}" if today else "cortex_observer_undated"
+            self._base = self.output_dir / f"{stem}.jsonl"
+            candidates = [(0, self._base)]
+            for path in self.output_dir.glob(f"{stem}_*.jsonl"):
+                suffix = path.stem[len(stem)+1:]
+                if suffix.isascii() and suffix.isdigit():
+                    candidates.append((int(suffix), path))
+            self._sequence, self._current_file = max(candidates, key=lambda item: item[0])
+            self._current_date = today
 
-    def _rotate_if_needed(self, incoming_size: int = 0) -> None:
+        self._current_size = (
+            os.fstat(self._stream.fileno()).st_size if self._stream is not None
+            else self._size_on_disk()
+        )
+        if self._current_size and self._current_size + incoming_size > self.max_size:
+            self.close()
+            self._sequence += 1
+            self._current_file = self._base.with_name(f"{self._base.stem}_{self._sequence:03d}.jsonl")
+            self._current_size = self._size_on_disk()
+
+    def _size_on_disk(self):
+        try:
+            return self._current_file.stat().st_size
+        except FileNotFoundError:
+            return 0
+
+    def close(self):
         with self._lock:
-            today = datetime.now(timezone.utc).strftime("%Y%m%d")
-            if self._current_file is None or (self.daily_rotation and today != self._current_date):
-                self.output_dir.mkdir(parents=True, exist_ok=True)
-                self._current_date = today
-                base = self._get_target_file()
-                candidates = [(0, base)]
-                for path in self.output_dir.glob(f"{base.stem}_*.jsonl"):
-                    suffix = path.stem[len(base.stem)+1:]
-                    if suffix.isdigit():
-                        candidates.append((int(suffix), path))
-                seq, self._current_file = max(candidates, key=lambda item: item[0])
-                self._sequence = seq
-                self._base = base
-                self._current_size = self._current_file.stat().st_size if self._current_file.exists() else 0
-            if self._current_size and self._current_size + incoming_size > self.max_size:
-                self._sequence += 1
-                self._current_file = self._base.with_name(f"{self._base.stem}_{self._sequence:03d}.jsonl")
-                self._current_size = 0
+            if self._stream is not None:
+                stream, self._stream = self._stream, None
+                stream.close()
 
     def write(self, line: str) -> None:
-        payload = line + "\n"
-        size = len(payload.encode("utf-8"))
+        payload = (line + "\n").encode("utf-8")
         with self._lock:
-            for attempt in range(3):
+            for attempt in range(5):
                 try:
-                    self._rotate_if_needed(size)
-                    with open(self._current_file, "a", encoding="utf-8", newline="\n") as stream:
-                        stream.write(payload)
-                    self._current_size += size
-                    return
+                    self._rotate_if_needed(len(payload))
+                    if self._stream is None:
+                        self._stream = open(self._current_file, "ab", buffering=0)
+                    break
                 except PermissionError:
-                    if attempt == 2:
+                    if attempt == 4:
                         raise
-                    time.sleep(0.01 * (attempt + 1))
+                    time.sleep(0.025 * 2 ** attempt)
+            try:
+                if self._stream.write(payload) != len(payload):
+                    raise OSError("Partial JSONL write")
+                self._stream.flush()
+            except OSError:
+                try:
+                    self._stream.truncate(self._current_size)
+                finally:
+                    self.close()
+                    self._current_size = self._size_on_disk()
+                raise
+            self._current_size += len(payload)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -291,49 +545,51 @@ class RotatingJsonlWriter:
 # ──────────────────────────────────────────────────────────────────────────────
 
 class CortexObserver:
-    """
-    Pure cognitive observer for V10 Cortex Live.
-    - observe_only=True: zero paper, zero strategy, zero embedding init
-    - TF isolation: bounded deques per (symbol, tf, currency)
-    - Detects 3 context types + macro_tag join
-    - Outputs JSONL with rotation
-    """
+    """Observe closed SDI bars with bounded state per (symbol, timeframe)."""
 
-    OBSERVER_VERSION = "v1.0.0"
-    CURRENCIES = ["usd", "eur", "gbp", "jpy", "cad", "chf", "aud", "nzd"]
+    CURRENCIES = CURRENCIES
+    OBSERVER_VERSION = "v2.0.0"
 
     def __init__(self, config: ObserverConfig):
         self.config = config
         self.symbols = {s.upper() for s in config.symbols}
         self.timeframes = {tf.lower() for tf in config.timeframes}
-        if config.history_maxlen < 1:
-            raise ValueError("history_maxlen must be positive")
-        self.running = False
+        self.epps_filter_tfs = {tf.lower() for tf in config.epps_filter_tfs}
+        self.multi_currency_tfs = {tf.lower() for tf in config.multi_currency_tfs}
+        self.domino_oceanic_tfs = {tf.lower() for tf in config.domino_oceanic_tfs}
+        if not config.observe_only:
+            raise ValueError("CortexObserver requires observe_only=True")
+        if self.epps_filter_tfs & (self.multi_currency_tfs | self.domino_oceanic_tfs):
+            raise ValueError("An Epps-filtered timeframe cannot enable multi-currency observations")
+        if self.timeframes - TF_SECONDS.keys():
+            raise ValueError("Observer timeframe without a nominal duration")
+        if min(config.history_maxlen, config.velocity_maxlen, config.hourly_bucket_days,
+               config.min_hourly_samples, config.dynamic_extreme_min_bars, config.domino_min_bars) < 1:
+            raise ValueError("Observer history sizes and sample counts must be positive")
+        if (not 0 < config.ewma_decay < 1 or not finite_number(config.ewma_min_effective)
+                or config.ewma_min_effective < 1):
+            raise ValueError("Invalid EWMA configuration")
+        if not 1 <= config.ilr_eps < 50 or not 0 < config.basket_node_threshold_pts <= 100:
+            raise ValueError("Invalid ILR floor or basket width")
 
-        # Macro tag cache (lightweight, mtime-based)
+        self._lock = threading.RLock()
+        self._stopped = False
         self.macro_cache = MacroTagCache(config.news_ledger_path, config.macro_tag_window_min)
-
-        # JSONL output with rotation
         self.writer = RotatingJsonlWriter(
-            config.output_dir,
-            config.jsonl_max_size_mb,
-            config.jsonl_daily_rotation
+            config.output_dir, config.jsonl_max_size_mb, config.jsonl_daily_rotation,
         )
-
-        # State: per (symbol, tf) isolated histories
-        # structure: {symbol: {tf: {currency: deque(maxlen=history_maxlen)}}}
-        self.force_history: Dict[str, Dict[str, Dict[str, deque]]] = defaultdict(
-            lambda: defaultdict(lambda: defaultdict(
-                lambda: deque(maxlen=config.history_maxlen)
-            ))
-        )
-
-        # Track last bar_time per (symbol, tf) for closed-bar detection
-        self.last_bar_time: Dict[Tuple[str, str], int] = {}
-
-        # Stats
+        self.force_history = {}
+        self.hourly_buckets = {}
+        self.velocity_history = {}
+        self.hourly_velocity = {}
+        self.tail_persistence = {}
+        self.last_bar_time = {}
+        self.last_forces = {}
+        self._pair_counts = {}
+        self._started_at = time.monotonic()
         self.stats = {
-            "bars_received": 0,
+            "messages_received": 0,
+            "closed_bars_received": 0,
             "contexts_logged": 0,
             "dynamic_extreme_count": 0,
             "domino_oceanic_count": 0,
@@ -343,322 +599,303 @@ class CortexObserver:
             "errors": 0,
         }
 
-        logging.info(f"Cortex Observer initialized: observe_only={config.observe_only}")
-        logging.info(f"  Symbols: {config.symbols}, TFs: {config.timeframes}")
-        logging.info(f"  History maxlen: {config.history_maxlen}")
-        logging.info(f"  Output: {config.output_dir}")
-
-    def _ensure_history_structure(self, symbol: str, tf: str) -> None:
-        """Ensure history structure exists for symbol+tf."""
-        if tf not in self.force_history[symbol]:
-            for ccy in self.CURRENCIES:
-                self.force_history[symbol][tf][ccy] = deque(maxlen=self.config.history_maxlen)
-
-    def _update_forces(self, symbol: str, tf: str, forces: Dict[str, Any]) -> bool:
-        symbol, tf = symbol.upper(), tf.lower()
-        if symbol not in self.symbols or tf not in self.timeframes:
-            self.stats["errors"] += 1
-            return False
-        # Validate the entire snapshot before changing any deque.
+    @staticmethod
+    def _values(forces):
         if not isinstance(forces, dict):
-            self.stats["errors"] += 1
-            return False
+            return None
         values = {}
         for ccy, data in forces.items():
             name = str(ccy).lower()
-            if name in self.CURRENCIES:
+            if name in CURRENCY_SET:
                 value = data.get("value") if isinstance(data, dict) else data
-                if not finite_number(value):
-                    self.stats["errors"] += 1
-                    return False
+                if name in values or not finite_number(value) or not 0 <= value <= 100:
+                    return None
                 values[name] = float(value)
-        if set(values) != set(self.CURRENCIES):
-            self.stats["errors"] += 1
-            return False
-        if not all(math.isfinite(v) for v in (
-            sum(values.values()), values["gbp"] - values["usd"],
-            values["eur"] - values["gbp"], max(values.values()) - min(values.values()),
-        )):
-            self.stats["errors"] += 1
-            return False
-        self._ensure_history_structure(symbol, tf)
-        for ccy, value in values.items():
-            self.force_history[symbol][tf][ccy].append(value)
-        return True
+        return values if values.keys() == CURRENCY_SET else None
 
-    def _detect_dynamic_extreme(self, symbol: str, tf: str) -> Optional[Dict[str, Any]]:
-        """Detect if GBP/USD are at dynamic extremes (P10/P90) vs their TF history."""
-        if tf not in self.force_history[symbol]:
+    def _count(self, field, key=None):
+        self.stats[field] += 1
+        if key is not None:
+            self._pair_counts.setdefault(key, defaultdict(int))[field] += 1
+
+    def _ensure_history_structure(self, symbol, tf):
+        if tf in self.force_history.get(symbol, {}):
+            return
+        currencies = LEVEL_CURRENCIES if tf in self.epps_filter_tfs else CURRENCIES
+        self.force_history.setdefault(symbol, {})[tf] = {
+            c: deque(maxlen=self.config.history_maxlen) for c in currencies
+        }
+        self.velocity_history.setdefault(symbol, {})[tf] = {
+            c: deque(maxlen=self.config.velocity_maxlen) for c in (*LEVEL_CURRENCIES, "gu")
+        }
+        self.tail_persistence.setdefault(symbol, {})[tf] = dict.fromkeys(LEVEL_CURRENCIES, 0)
+        if tf not in {"d1", "w1"}:
+            self.hourly_buckets.setdefault(symbol, {})[tf] = {c: {} for c in LEVEL_CURRENCIES}
+            self.hourly_velocity.setdefault(symbol, {})[tf] = {c: {} for c in (*LEVEL_CURRENCIES, "gu")}
+
+    @staticmethod
+    def _market_slot(utc, tf):
+        if tf in {"d1", "w1"}:
             return None
+        hours = 4 if tf == "h4" else 1
+        return _market_time(utc, LONDON).hour // hours * hours
 
-        gbp_hist = list(self.force_history[symbol][tf].get("gbp", []))
-        usd_hist = list(self.force_history[symbol][tf].get("usd", []))
-
-        min_bars = self.config.dynamic_extreme_min_bars
-        if len(gbp_hist) < min_bars or len(usd_hist) < min_bars:
-            return None
-
-        gbp_arr = np.array(gbp_hist)
-        usd_arr = np.array(usd_hist)
-
-        gbp_p10, gbp_p90 = np.percentile(gbp_arr, [10, 90])
-        usd_p10, usd_p90 = np.percentile(usd_arr, [10, 90])
-
-        gbp_curr = gbp_hist[-1]
-        usd_curr = usd_hist[-1]
-
-        extremes = []
-        if gbp_curr < gbp_p10:
-            extremes.append({"currency": "GBP", "type": "P10_LOW", "value": gbp_curr, "threshold": gbp_p10})
-        elif gbp_curr > gbp_p90:
-            extremes.append({"currency": "GBP", "type": "P90_HIGH", "value": gbp_curr, "threshold": gbp_p90})
-
-        if usd_curr < usd_p10:
-            extremes.append({"currency": "USD", "type": "P10_LOW", "value": usd_curr, "threshold": usd_p10})
-        elif usd_curr > usd_p90:
-            extremes.append({"currency": "USD", "type": "P90_HIGH", "value": usd_curr, "threshold": usd_p90})
-
-        if extremes:
-            return {
-                "extremes": extremes,
-                "gbp_p10": float(gbp_p10), "gbp_p90": float(gbp_p90),
-                "usd_p10": float(usd_p10), "usd_p90": float(usd_p90),
-                "bars_used": len(gbp_hist),
+    def _reference_bounds(self, history, hourly, slot, currencies):
+        # The legacy JSON mode name is retained; market_hour_slot carries the slot.
+        for source, minimum, mode in (
+            ({c: hourly.get(c, {}).get(slot, ()) for c in currencies},
+             self.config.min_hourly_samples, "hourly_utc"),
+            (history, self.config.dynamic_extreme_min_bars, "global_fallback"),
+        ):
+            bars = len(source[currencies[0]])
+            if bars < minimum:
+                continue
+            bounds = {
+                c: _ewma_quantiles(source[c], (0.1, 0.9), self.config.ewma_decay, self.config.ewma_min_effective)
+                for c in currencies
             }
-        return None
+            if all(value is not None for value in bounds.values()):
+                return bounds, mode, bars
+        return {}, "insufficient", 0
 
-    def _detect_domino_oceanic(self, symbol: str, tf: str) -> Optional[Dict[str, Any]]:
-        """Detect domino oceanic: AUD/NZD vs GBP/USD + CAD/JPY relative state."""
-        if tf not in self.config.domino_oceanic_tfs:
+    @staticmethod
+    def _classify(value, bounds, require_spread=False):
+        if bounds is None:
             return None
-        if tf not in self.force_history[symbol]:
+        low, high = bounds
+        if require_spread and high <= low:
+            return "normal"
+        if value > high:
+            return "high"
+        if value < low:
+            return "low"
+        return "normal"
+
+    def _level_observation(self, values, bounds, mode, bars, tails):
+        extremes = []
+        for c in LEVEL_CURRENCIES:
+            status = self._classify(values[c], bounds.get(c), require_spread=True)
+            direction = 1 if status == "high" else -1 if status == "low" else 0
+            if direction:
+                p10, p90 = bounds[c]
+                label, threshold = ("P90_HIGH", p90) if direction > 0 else ("P10_LOW", p10)
+                extremes.append({"currency": c.upper(), "type": label, "value": round(values[c], 2),
+                                 "threshold": round(threshold, 2)})
+            previous = tails[c]
+            tails[c] = previous + direction if previous * direction > 0 else direction
+        if not extremes:
             return None
-
-        hist = self.force_history[symbol][tf]
-        aud = list(hist.get("aud", []))
-        nzd = list(hist.get("nzd", []))
-        gbp = list(hist.get("gbp", []))
-        usd = list(hist.get("usd", []))
-        cad = list(hist.get("cad", []))
-        jpy = list(hist.get("jpy", []))
-
-        if len(aud) < 10 or len(nzd) < 10 or len(gbp) < 10 or len(usd) < 10 or len(cad) < 10 or len(jpy) < 10:
-            return None
-
-        # Current values
-        aud_c, nzd_c = aud[-1], nzd[-1]
-        gbp_c, usd_c = gbp[-1], usd[-1]
-        cad_c, jpy_c = cad[-1], jpy[-1]
-
-        # Rank within TF history (0=weakest, 1=strongest)
-        def rank(val, arr):
-            arr_np = np.array(arr)
-            return float(np.sum(arr_np <= val) / len(arr_np))
-
-        ranks = {
-            "AUD": rank(aud_c, aud),
-            "NZD": rank(nzd_c, nzd),
-            "GBP": rank(gbp_c, gbp),
-            "USD": rank(usd_c, usd),
-            "CAD": rank(cad_c, cad),
-            "JPY": rank(jpy_c, jpy),
+        return {
+            "extremes": extremes,
+            "gbp_p10": round(bounds["gbp"][0], 2), "gbp_p90": round(bounds["gbp"][1], 2),
+            "usd_p10": round(bounds["usd"][0], 2), "usd_p90": round(bounds["usd"][1], 2),
+            "bars_used": bars, "quantile_mode": mode,
         }
 
-        # Domino: AUD/NZD extreme vs GBP/USD middle + CAD/JPY divergence
-        aud_nzd_avg = (ranks["AUD"] + ranks["NZD"]) / 2
-        gbp_usd_avg = (ranks["GBP"] + ranks["USD"]) / 2
-        cad_jpy_diff = abs(ranks["CAD"] - ranks["JPY"])
+    def _detect_domino_oceanic(self, history, values):
+        currencies = ("aud", "nzd", "gbp", "usd", "cad", "jpy")
+        if any(len(history[c]) < self.config.domino_min_bars for c in currencies):
+            return None
 
-        # Signal if AUD/NZD compressed (both high or both low) while GBP/USD neutral
-        # and CAD/JPY diverging
-        if (aud_nzd_avg > 0.8 or aud_nzd_avg < 0.2) and 0.3 < gbp_usd_avg < 0.7 and cad_jpy_diff > 0.4:
+        def rank(c):
+            value = values[c]
+            return sum(1 if past < value else 0.5 if past == value else 0 for past in history[c]) / len(history[c])
+
+        aud, nzd, gbp, usd, cad, jpy = ranks = tuple(rank(c) for c in currencies)
+        divergence = abs(cad - jpy)
+        if (min(aud, nzd) > 0.8 or max(aud, nzd) < 0.2) and 0.3 < gbp < 0.7 and 0.3 < usd < 0.7 and divergence > 0.4:
             return {
                 "type": "domino_oceanic",
-                "aud_nzd_rank_avg": round(aud_nzd_avg, 3),
-                "gbp_usd_rank_avg": round(gbp_usd_avg, 3),
-                "cad_jpy_rank_diff": round(cad_jpy_diff, 3),
-                "ranks": {k: round(v, 3) for k, v in ranks.items()},
+                "aud_nzd_rank_avg": round((aud + nzd) / 2, 3),
+                "gbp_usd_rank_avg": round((gbp + usd) / 2, 3),
+                "cad_jpy_rank_diff": round(divergence, 3),
+                "ranks": {c.upper(): round(v, 3) for c, v in zip(currencies, ranks)},
             }
         return None
 
-    def _detect_basket_node(self, symbol: str, tf: str) -> Optional[Dict[str, Any]]:
-        """Detect basket node: currencies compressed within < 4pts range."""
-        if tf not in self.force_history[symbol]:
-            return None
-
-        hist = self.force_history[symbol][tf]
-        curr_values = {}
-        for ccy in self.CURRENCIES:
-            h = hist.get(ccy, ())
-            if h:
-                curr_values[ccy.upper()] = h[-1]
-
-        if len(curr_values) < 8:
-            return None
-
-        values = list(curr_values.values())
-        spread = max(values) - min(values)
+    def _detect_basket_node(self, values, cluster):
         threshold = self.config.basket_node_threshold_pts
-
+        spread = max(values.values()) - min(values.values())
         if spread < threshold:
-            # Find which currencies are in the compressed cluster
-            median_val = np.median(values)
-            compressed = [ccy for ccy, v in curr_values.items() if abs(v - median_val) < threshold / 2]
+            selected = values
+            scope = "all"
+        elif len(cluster) >= 5 and all(abs(values["usd"] - value) >= threshold for value, _ in cluster):
+            selected = {c: value for value, c in cluster}
+            scope = "ex_usd"
+            spread = cluster[-1][0] - cluster[0][0]
+        else:
+            return None
+        return {
+            "type": "basket_node", "scope": scope, "spread_pts": round(spread, 2),
+            "threshold_pts": threshold, "compressed_currencies": [c.upper() for c in selected],
+            "count": len(selected), "median_force": round(median(selected.values()), 1),
+            "all_forces": {c.upper(): round(v, 1) for c, v in values.items()},
+        }
 
-            return {
-                "type": "basket_node",
-                "spread_pts": round(spread, 2),
-                "threshold_pts": threshold,
-                "compressed_currencies": compressed,
-                "count": len(compressed),
-                "median_force": round(float(median_val), 1),
-                "all_forces": {k: round(v, 1) for k, v in curr_values.items()},
-            }
-        return None
-
-    def _compute_core_metrics(self, symbol: str, tf: str) -> Tuple[float, float, float]:
-        """Compute G_U, E_G, SUM8 for current bar."""
-        if tf not in self.force_history[symbol]:
-            return 0.0, 0.0, 0.0
-
-        hist = self.force_history[symbol][tf]
-        gbp = hist["gbp"][-1]
-        usd = hist["usd"][-1]
-        eur = hist["eur"][-1]
-
-        g_u = round(gbp - usd, 1)
-        e_g = round(eur - gbp, 1)
-
-        sum8 = 0.0
-        for ccy in self.CURRENCIES:
-            h = hist.get(ccy, ())
-            if h:
-                sum8 += h[-1]
-
-        return g_u, e_g, sum8
+    @staticmethod
+    def _append_sample(history, hourly, slot, values, capacity):
+        for c, value in values.items():
+            history[c].append(value)
+            if slot is not None and c in hourly:
+                slots = hourly[c]
+                if slot not in slots:
+                    slots[slot] = deque(maxlen=capacity)
+                slots[slot].append(value)
 
     def process_closed_bar(
-        self,
-        symbol: str,
-        tf: str,
-        bar_time: int,
-        bar_close: float,
-        forces: Dict[str, Any],
-        tick_volume: int = 0,
-        fatman_version: str = ""
+        self, symbol: str, tf: str, bar_time: int, bar_close: float,
+        forces: Dict[str, Any], tick_volume: int = 0, fatman_version: str = "",
     ) -> Optional[ObserverContext]:
-        """
-        Process a closed bar: update history, detect contexts, log JSONL.
-        Returns ObserverContext if any context detected, None otherwise.
-        """
+        """Classify against prior closed bars, then add the current sample."""
+        with self._lock:
+            if self._stopped:
+                return None
+            return self._process_closed_bar(symbol, tf, bar_time, bar_close, forces, tick_volume, fatman_version)
+
+    def _process_closed_bar(self, symbol, tf, bar_time, bar_close, forces, tick_volume, fatman_version):
         if not isinstance(symbol, str) or not isinstance(tf, str):
-            self.stats["errors"] += 1
+            self._count("closed_bars_received")
+            self._count("errors")
             return None
         symbol, tf = symbol.upper(), tf.lower()
         key = (symbol, tf)
         if symbol not in self.symbols or tf not in self.timeframes:
-            self.stats["errors"] += 1
+            self._count("closed_bars_received")
+            self._count("errors")
             return None
-        if not valid_bar_time(bar_time) or not finite_number(bar_close) or not finite_number(tick_volume):
-            self.stats["errors"] += 1
+        self._count("closed_bars_received", key)
+        if (not valid_bar_time(bar_time) or not finite_number(bar_close) or bar_close <= 0
+                or not isinstance(tick_volume, Integral) or isinstance(tick_volume, bool) or tick_volume < 0
+                or not isinstance(fatman_version, str)):
+            self._count("errors", key)
             return None
-        if bar_time <= self.last_bar_time.get(key, 0):
+        bar_time = int(bar_time)
+        previous_time = self.last_bar_time.get(key, 0)
+        if bar_time <= previous_time:
             return None
-        if not self._update_forces(symbol, tf, forces):
+        values = self._values(forces)
+        if values is None:
+            self._count("errors", key)
             return None
+
+        self._ensure_history_structure(symbol, tf)
+        history = self.force_history[symbol][tf]
+        velocity = self.velocity_history[symbol][tf]
+        hour_levels = self.hourly_buckets.get(symbol, {}).get(tf, {})
+        hour_velocity = self.hourly_velocity.get(symbol, {}).get(tf, {})
+        tails = self.tail_persistence[symbol][tf]
+        utc = datetime.fromtimestamp(bar_time, tz=timezone.utc)
+        slot = self._market_slot(utc, tf)
+        tf_seconds = TF_SECONDS[tf]
+        bucket_capacity = self.config.hourly_bucket_days * max(1, 3600 // tf_seconds)
+
+        bounds, mode, bars = self._reference_bounds(history, hour_levels, slot, LEVEL_CURRENCIES)
+        deltas = {}
+        velocity_extreme = None
+        if previous_time and 2 * (bar_time - previous_time) <= 3 * tf_seconds:
+            last = self.last_forces[key]
+            deltas = {c: values[c] - last[c] for c in LEVEL_CURRENCIES}
+            deltas["gu"] = deltas["gbp"] - deltas["usd"]
+            vel_bounds, _, _ = self._reference_bounds(velocity, hour_velocity, slot, tuple(deltas))
+            if vel_bounds:
+                velocity_extreme = {f"delta_{c}": self._classify(value, vel_bounds.get(c))
+                                    for c, value in deltas.items()}
+        else:
+            tails.update(dict.fromkeys(LEVEL_CURRENCIES, 0))
+        dynamic = self._level_observation(values, bounds, mode, bars, tails)
+        domino = self._detect_domino_oceanic(history, values) if tf in self.domino_oceanic_tfs else None
+        multi = tf in self.multi_currency_tfs
+        cluster = _non_usd_cluster(values, self.config.basket_node_threshold_pts) if multi else []
+        basket = self._detect_basket_node(values, cluster) if multi else None
+
+        self._append_sample(history, hour_levels, slot, {c: values[c] for c in history}, bucket_capacity)
+        self._append_sample(velocity, hour_velocity, slot, deltas, bucket_capacity)
+        self.last_forces[key] = {c: values[c] for c in LEVEL_CURRENCIES}
         self.last_bar_time[key] = bar_time
 
-        # Detect 3 context types
-        dyn_ext = self._detect_dynamic_extreme(symbol, tf)
-        domino = self._detect_domino_oceanic(symbol, tf)
-        basket = self._detect_basket_node(symbol, tf)
-
-        # Macro tag
-        macro_tag = self.macro_cache.get_macro_tag(bar_time)
-
-        # Core metrics
-        g_u, e_g, sum8 = self._compute_core_metrics(symbol, tf)
-
-        # Only log if at least one context detected
-        if not (dyn_ext or domino or basket):
+        velocity_active = velocity_extreme and any(status in {"high", "low"} for status in velocity_extreme.values())
+        if not (dynamic or domino or basket or velocity_active):
             return None
 
-        if macro_tag:
-            self.stats["macro_tag_hits"] += 1
-
-        # Build context
+        macro_tag = self.macro_cache.get_macro_tag(bar_time)
+        sum8 = math.fsum(values.values()) if multi else None
         ctx = ObserverContext(
             timestamp=datetime.now(timezone.utc).isoformat(),
-            symbol=symbol,
-            timeframe=tf,
-            bar_time=bar_time,
-            bar_close=bar_close,
-            dynamic_extreme=dyn_ext,
-            domino_oceanic=domino,
-            basket_node=basket,
-            macro_tag=macro_tag,
-            g_u=g_u,
-            e_g=e_g,
-            sum8=sum8,
-            sum8_out_of_range=tf in {"h4", "h1", "m30", "m15"} and not 350 <= sum8 <= 450,
-            tick_volume=tick_volume,
-            fatman_version=fatman_version,
+            symbol=symbol, timeframe=tf, bar_time=bar_time, bar_close=float(bar_close),
+            dynamic_extreme=dynamic, domino_oceanic=domino, basket_node=basket,
+            macro_tag=macro_tag, g_u=round(values["gbp"] - values["usd"], 1),
+            e_g=round(values["eur"] - values["gbp"], 1) if multi else None,
+            sum8=sum8, sum8_out_of_range=sum8 is not None and not 350 <= sum8 <= 450,
+            tick_volume=int(tick_volume), fatman_version=fatman_version,
+            basket_dispersion_all=compute_basket_dispersion(values) if multi else None,
+            basket_dispersion_ex_usd=compute_basket_dispersion(values, exclude_usd=True) if multi else None,
+            basket_node_ex_usd=len(cluster) if multi else None,
+            ilr_balances=compute_ilr_balances(values, self.config.ilr_eps) if multi else None,
+            quantile_mode=mode, hour_utc=utc.hour, market_hour_slot=slot,
+            velocity_extreme=velocity_extreme, level_tail_persistence={c: abs(n) for c, n in tails.items()},
+            epps_filtered=tf in self.epps_filter_tfs,
         )
-
-        # Write JSONL
         try:
             self.writer.write(ctx.to_json())
         except (ValueError, TypeError, OSError):
-            self.stats["errors"] += 1
+            self._count("errors", key)
             logging.exception("Observer context write rejected")
             return None
 
-        # Update stats
-        self.stats["contexts_logged"] += 1
-        if dyn_ext:
-            self.stats["dynamic_extreme_count"] += 1
-        if domino:
-            self.stats["domino_oceanic_count"] += 1
-        if basket:
-            self.stats["basket_node_count"] += 1
-
+        self._count("contexts_logged", key)
+        for field, event in (("dynamic_extreme_count", dynamic), ("domino_oceanic_count", domino),
+                             ("basket_node_count", basket), ("macro_tag_hits", macro_tag)):
+            if event:
+                self._count(field, key)
         return ctx
 
-    def process_message(self, topic: str, data: Dict[str, Any]) -> Optional[ObserverContext]:
-        """Process incoming ZMQ message (forming/closed/ticks)."""
-        self.stats["bars_received"] += 1
-
-        if topic.startswith("closed.") and isinstance(data, dict):
-            parts = topic.split(".")
-            if len(parts) != 2:
+    def process_message(self, topic: str | bytes, data: Dict[str, Any]) -> Optional[ObserverContext]:
+        """Route accepted bridge topics without sampling forming bars or ticks."""
+        with self._lock:
+            if self._stopped:
                 return None
-            return self.process_closed_bar(
-                data.get("symbol", "GBPUSD"), parts[1],
-                data.get("bar_time", 0), data.get("close", 0.0),
-                data.get("forces", {}), data.get("tick_volume", 0),
-                data.get("fatman_version", ""),
+            self._count("messages_received")
+            try:
+                if isinstance(topic, bytes):
+                    topic = topic.decode("utf-8")
+            except UnicodeError:
+                self._count("errors")
+                return None
+            if not isinstance(topic, str):
+                self._count("errors")
+                return None
+            if not topic.startswith("closed."):
+                return None
+            parts = topic.split(".")
+            if len(parts) != 2 or not isinstance(data, dict):
+                self._count("closed_bars_received")
+                self._count("errors")
+                return None
+            return self._process_closed_bar(
+                data.get("symbol"), parts[1], data.get("bar_time"), data.get("close"),
+                data.get("forces"), data.get("tick_volume", 0), data.get("fatman_version", ""),
             )
 
-        return None
-
     def get_stats(self) -> Dict[str, Any]:
-        """Return observer statistics."""
-        uptime = time.time() - self.stats["start_time"]
-        return {
-            **self.stats,
-            "uptime_sec": round(uptime, 1),
-            "history_sizes": {
-                symbol: {
-                    tf: {ccy: len(dq) for ccy, dq in tfs.items()}
-                    for tf, tfs in symbol_tfs.items()
-                }
-                for symbol, symbol_tfs in self.force_history.items()
-            },
-        }
+        with self._lock:
+            uptime = time.monotonic() - self._started_at
+            counts = {}
+            for (symbol, tf), counters in self._pair_counts.items():
+                counts.setdefault(symbol, {})[tf] = dict(counters)
+            return {
+                **self.stats, "uptime_sec": round(uptime, 1), "macro_reload_errors": self.macro_cache.reload_errors,
+                "counts_by_symbol_tf": counts,
+                "history_sizes": {
+                    symbol: {tf: {c: len(samples) for c, samples in currencies.items()}
+                             for tf, currencies in timeframes.items()}
+                    for symbol, timeframes in self.force_history.items()
+                },
+            }
 
     def stop(self) -> None:
-        self.running = False
-        logging.info(f"Cortex Observer stopped: {self.get_stats()}")
+        with self._lock:
+            self._stopped = True
+            self.writer.close()
 
 
 # ──────────────────────────────────────────────────────────────────────────────

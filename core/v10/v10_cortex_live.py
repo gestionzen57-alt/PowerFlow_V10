@@ -595,7 +595,7 @@ class CortexLive:
         while self.running:
             try:
                 topic, msg = await self.zmq_sub.recv_multipart()
-                await self._process_message(topic.decode(), msg)
+                await self._process_message(topic, msg)
             except zmq.Again:
                 continue
             except zmq.ZMQError:
@@ -606,7 +606,7 @@ class CortexLive:
                 logging.error(f"ZMQ error: {e}")
                 await asyncio.sleep(1)
 
-    async def _process_message(self, topic: str, msg: bytes):
+    async def _process_message(self, topic: str | bytes, msg: bytes):
         try:
             data = json.loads(msg.decode())
         except (json.JSONDecodeError, UnicodeError):
@@ -621,13 +621,18 @@ class CortexLive:
             finally:
                 if self._observer_task.done():
                     self._observer_task = None
-            if topic.startswith("closed."):
-                symbol = data.get("symbol", "GBPUSD")
+            if isinstance(topic, bytes):
+                try:
+                    topic = topic.decode("utf-8")
+                except UnicodeError:
+                    return
+            if topic.startswith("closed.") and topic.count(".") == 1:
+                symbol = data.get("symbol")
                 tf = topic.split(".")[1].lower()
                 if isinstance(symbol, str):
                     key = (symbol.upper(), tf)
                     stamp = self.observer.last_bar_time.get(key)
-                    if stamp is not None and stamp > self._last_bar_time.get(key, 0):
+                    if stamp is not None and stamp == data.get("bar_time") and stamp > self._last_bar_time.get(key, 0):
                         self._last_bar_time[key] = stamp
                         hist = self.observer.force_history[key[0]][tf]
                         for ccy, values in hist.items():
@@ -638,6 +643,8 @@ class CortexLive:
                         self.latest_regime_prob_by_tf[key] = data.get("regime_prob", 0.25)
             return
 
+        if isinstance(topic, bytes):
+            topic = topic.decode("utf-8")
         if topic.startswith("forming.") or topic.startswith("closed."):
             tf = topic.split(".")[1]
             forces = data.get("forces", {})
@@ -984,11 +991,13 @@ async def main():
         return 1
     finally:
         pending = list(cortex.pending_decisions.values())
-        cortex.stop()
+        try:
+            if cortex._observer_task is not None:
+                await cortex._observer_task
+        finally:
+            cortex.stop()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
-        if cortex._observer_task is not None:
-            await cortex._observer_task
 
     return 0
 
