@@ -5,6 +5,17 @@
 
 ---
 
+## 2026-12-01 — Mon Œil à Travers la DB · recette du lot Zone 1
+
+La lentille lit une copie SQLite en lecture seule et l'observateur isole chaque unité de temps. La recette couvre les 18 constats du Compte B, dont le Fibo HTF indépendant de la distance structurelle, les fenêtres DST, le préchauffage et le veilleur JSONL. L'export est autonome. Telegram reste sur option et utilise une file bornée. Aucun processus live n'a été redémarré.
+
+- Copie certifiée `D:/Backup_V10/export_froid/v10_closed_froid_2026-12-01.db`. Export `D:/Backup_V10/export_froid/oeil_db_2026-12-01.html` généré en 0,391 s. Aucun lien réseau. Filtres, triple horloge et carnet vérifiés dans Edge.
+- 27 pins affichés sur cette copie, contre 63 mesurés avant correction et 64 annoncés par l'audit. Répartition S1 H4 ×1, S2 H1 ×4, S3 M30 ×1, S4 M15 ×8, S5 M5 ×3, S6 M1 ×7, S7 M5 ×1, S8 M15 ×1 et S8 M5 ×1.
+- Pytest en worktree sur Windows et Python 3.14. 1 539 passés, dont 36 sur le lot, 162 ignorés et un échec préexistant `KeyError: 'gbp'` dans `test_cortex_observe_only_preserves_tf_identity`. L'échec est reproduit sur la référence `3655303`.
+- Les trois SHA-256 R9 de `D:/Projet/V10` concordent avec la section HASHES. Risk Shield R10 inchangé. Le lanceur est `scripts/v10_ouvrir_oeil_db.bat`.
+
+---
+
 ## 🎯 STATUT GLOBAL : ✅ PRÊT POUR DÉPLOIEMENT
 
 | Composant | Version | Status | Détails |

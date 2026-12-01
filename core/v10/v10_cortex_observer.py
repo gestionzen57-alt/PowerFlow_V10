@@ -446,18 +446,13 @@ class MacroTagCache:
             return "TIER1"
         utc = datetime.fromtimestamp(int(bar_time), tz=timezone.utc)
         day = utc.date().toordinal()
-        for tag, zone, start, end in (
-            ("WMR_FIX", LONDON, 15*3600+45*60, 16*3600+5*60),
-            ("ROLLOVER", NEW_YORK, 16*3600, 18*3600),
-        ):
+        from core.v10.v10_db_lens import time_masks
+
+        masks = time_masks(bar_time)
+        for tag, key in (("WMR_FIX", "is_wmr_fix"), ("ROLLOVER", "is_rollover")):
             if _in_intervals(intervals[tag], bar_time):
                 return tag
-            if _in_intervals(coverage[tag], day):
-                continue
-            local = _market_time(utc, zone)
-            second = local.hour * 3600 + local.minute * 60 + local.second
-            weekday = local.weekday()
-            if (weekday < 5 or (tag == "ROLLOVER" and weekday == 6)) and start <= second <= end:
+            if not _in_intervals(coverage[tag], day) and masks[key]:
                 return tag
         return None
 
@@ -607,6 +602,8 @@ class CortexObserver:
 
     def bootstrap_from_closed_db(self, db_path: str | Path) -> dict[str, int]:
         """Replay bounded closed history into causal state, without live counters or output."""
+        from core.v10.v10_db_lens import closed_predicate, epoch, normalize_stamp
+
         path = Path(db_path)
         if not path.is_file():
             logging.warning("Cortex bootstrap: fichier absent %s", path)
@@ -621,7 +618,9 @@ class CortexObserver:
             now = int(time.time())
             closed_tables = {row[1]: row[4] for row in conn.execute("PRAGMA main.table_list")
                              if row[2] == "table"}
-            for tf in sorted(self.timeframes):
+            for tf in ("w1", "d1", "h4", "h1", "m30", "m15", "m5", "m1"):
+                if tf not in self.timeframes:
+                    continue
                 if self._stop_event.is_set():
                     return {}
                 table = f"closed_{tf}"
@@ -642,37 +641,30 @@ class CortexObserver:
                 lower = max(1, now - span)
                 limit = min(250000, 2 * (span // duration + 2))
                 selected = [f'"{c}"' for c in ("bar_time", "close", *force_columns)]
-                selected.extend(f'"{c}"' if c in columns else "NULL" for c in ("created_at", "bar_time_utc"))
+                extra = ("created_at", "bar_time_utc", "fatman_version", "warmup_ok")
+                selected.extend(f'"{c}"' if c in columns else "NULL" for c in extra)
+                creation = "created_ts" if "created_ts" in columns else "created_at"
+                selected.append(f'"{creation}"' if creation in columns else "NULL")
                 # Production tables use a unique (symbol, bar_time) key WITHOUT ROWID.
                 tie_column = "bar_time" if closed_tables[table] else "rowid"
                 order = "bar_time DESC" if closed_tables[table] else "bar_time DESC, rowid DESC"
                 projection = ", ".join(selected)
-                check_sum = tf in {"h4", "h1", "m30", "m15"}
+                closed_only = closed_predicate(columns)
+                check_sum = tf not in {"m1", "m5"}
                 for symbol in sorted(self.symbols):
                     best = {}
                     cursor = conn.execute(
                         f'SELECT {tie_column}, {projection} FROM "{table}" WHERE symbol=? AND bar_time>=? AND bar_time<=? '
-                        f'ORDER BY {order} LIMIT ?', (symbol, lower, now + 10800, limit))
-                    for tie, raw_stamp, close, *samples, created_at, bar_time_utc in cursor:
+                        f'{closed_only} ORDER BY {order} LIMIT ?', (symbol, lower, now + 10800, limit))
+                    for tie, raw_stamp, close, *samples, created_at, marker, version, warmup, creation_time in cursor:
                         if self._stop_event.is_set():
                             return {}
                         if not valid_bar_time(raw_stamp) or not finite_number(close) or close <= 0:
                             continue
-                        utc_stamp = bar_time_utc if valid_bar_time(bar_time_utc) else None
-                        if utc_stamp is None and isinstance(bar_time_utc, str) and bar_time_utc.strip() not in ("", "0"):
-                            try:
-                                parsed = int(self._iso_epoch(bar_time_utc))
-                                utc_stamp = parsed if valid_bar_time(parsed) else None
-                            except (ValueError, OverflowError, OSError):
-                                pass
-                        created = self._created_epoch(created_at) if created_at is not None else None
-                        stamp = raw_stamp
-                        is_legacy = utc_stamp is not None and utc_stamp != raw_stamp
-                        if is_legacy:
-                            stamp = utc_stamp
-                        elif created is not None and stamp + duration > created + 120:
-                            stamp -= 7200
-                            is_legacy = True
+                        stamp, is_legacy = normalize_stamp(raw_stamp, duration, marker, epoch(creation_time), version)
+                        created = epoch(created_at) if created_at is not None else epoch(creation_time)
+                        if tf == "w1" and str(warmup).lower() in {"0", "false"}:
+                            continue
                         if stamp < lower or stamp + duration > now:
                             continue
                         values = self._values(dict(zip(CURRENCIES, samples)))
@@ -714,22 +706,6 @@ class CortexObserver:
             logging.warning("Cortex bootstrap: aucun historique exploitable dans %s", path)
         logging.info("Cortex bootstrap %s: bars_by_tf=%s", path, loaded)
         return loaded
-
-    @staticmethod
-    def _iso_epoch(value):
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return (dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)).timestamp()
-
-    @classmethod
-    def _created_epoch(cls, value):
-        try:
-            stamp = float(value)
-        except (ValueError, TypeError, OverflowError):
-            try:
-                stamp = cls._iso_epoch(value)
-            except (ValueError, TypeError, OverflowError, OSError):
-                return None
-        return (stamp / 1000 if stamp > 1e12 else stamp) if math.isfinite(stamp) else None
 
     @staticmethod
     def _values(forces):
@@ -1021,6 +997,11 @@ class CortexObserver:
             if not isinstance(topic, str):
                 self._count("errors")
                 return None
+            if isinstance(data, dict):
+                from core.v10.v10_db_lens import is_forming
+
+                if is_forming(data.get("is_forming")):
+                    return None
             if not topic.startswith("closed."):
                 return None
             parts = topic.split(".")
@@ -1065,3 +1046,581 @@ def create_observer(config: Optional[ObserverConfig] = None) -> CortexObserver:
     if config is None:
         config = ObserverConfig()
     return CortexObserver(config)
+
+# GBPUSD closed-bar observations shared by Cortex Live and the DB lens.
+EYE_SIGNATURES = {
+    "h4": "S1_H4_CADRE_INERTIE",
+    "h1": "S2_H1_NOEUD_CENTRAL",
+    "m30": "S3_M30_DOUBLE_EXTREME_BLOCS",
+    "m15": "S4_M15_EXCES_CHUTE_DIFF",
+    "m5": "S5_M5_CHASSE_VOL_MUR",
+    "m1": "S6_M1_RESSORT_PARALLELE",
+}
+S7 = "S7_M15_M5_REPULSION_DUAL_FORCE"
+S8 = "S8_H1_M5_PRECURSEUR_ASCENSION_PARALLELE"
+S9 = "S9_M30_M15_DOMINO_EURGBP_FILTER"
+EURGBP_VETO = "VETO_CONTRADICTION_EURGBP"
+ARCHIVE_TFS = {
+    S7: frozenset({"m15", "m5"}),
+    S8: frozenset({"h1", "m15", "m5"}),
+    S9: frozenset({"m30", "h1", "m15"}),
+    EURGBP_VETO: frozenset({"m15"}),
+}
+EYE_GUIDE = {
+    "S1": ("Le duel conserve son signe pendant un repli vers un mur.",
+           "Une cassure du socle ou du mur invalide la lecture du repli."),
+    "S2": ("Le panier se resserre après une phase de dispersion.",
+           "Un nœud ne donne pas la direction de sortie. Le veto décrit le duel seul."),
+    "S3": ("Deux pivots du SDI divergent du prix pendant une bascule du panier.",
+           "Une divergence peut persister tant que le prix prolonge sa jambe."),
+    "S4": ("Le prix rejette un mur et l'écart GBP–USD peut s'écarter malgré deux courbes parallèles.",
+           "Un écart qui se resserre ou une contradiction EUR–GBP affaiblit la lecture."),
+    "S5": ("Un retournement rapide, un réveil du volume ou un écart croissant attire l'œil.",
+           "Un mur à moins de 10 pips bloque la remontée de cette piste."),
+    "S6": ("Une longue évolution parallèle dans un micro-range précède une rupture du duel.",
+           "Le Fix WMR peut déformer la rupture. La veille se réarme à 16h05 UTC."),
+    "S7": ("Le duel se repousse sans croisement tenu ou les deux forces divergent du prix.",
+           "Sans proximité d'un mur, une divergence de prix manque de contexte."),
+    "S8": ("Un pic CHF ou un relais AUD–GBP précède une rotation. En M5, le prix et USD avancent ensemble.",
+           "Une rotation peut avorter. Le resserrement M5 est une empreinte locale."),
+    "S9": ("Un croisement océanien peut précéder un changement du duel. Le filtre EUR–GBP en révèle les contradictions.",
+           "Le précurseur peut durer. Le veto décrit une contradiction entre courbes."),
+}
+EYE_PERCENTILES = (10, 15, 50, 75, 90)
+
+
+def simplex_geometry(forces):
+    """Eight- and seven-currency dispersion, strict nodes and named ILR balances."""
+    balances = compute_ilr_balances(forces)
+    result = {
+        "ilr_usd_vs_g7": balances["usd_vs_g7"],
+        "ilr_risk_on_vs_safe": balances["carry_vs_funding"],
+        "ilr_gbp_vs_eur": balances["gbp_vs_eur"],
+    }
+    for exclude, suffix in ((False, ""), (True, "_ex_usd")):
+        values = sorted(value for c, value in forces.items() if not exclude or c != "usd")
+        result["span8" + suffix] = values[-1] - values[0]
+        result["std8" + suffix] = compute_basket_dispersion(forces, exclude)
+        result["node_count" + suffix] = max(
+            sum(upper - lower < 4 for upper in values[index:]) for index, lower in enumerate(values)
+        )
+    return result
+
+
+class ClosedBarQuantiles:
+    """Past-only, UTC-hour EWMA references for one timeframe."""
+    def __init__(self):
+        self.global_samples = defaultdict(lambda: deque(maxlen=96))
+        self.hours = defaultdict(lambda: deque(maxlen=96))
+
+    def append(self, hour, samples):
+        for name, value in samples.items():
+            self.global_samples[name].append(value)
+            self.hours[hour, name].append(value)
+
+    def bounds(self, hour, name):
+        local = self.hours[hour, name]
+        mode = "hourly_utc" if len(local) >= 15 else "global_fallback"
+        samples = local if mode == "hourly_utc" else self.global_samples[name]
+        result = _ewma_quantiles(samples, (0.10, 0.15, 0.50, 0.75, 0.90), 0.94, 10.0)
+        if result is None:
+            return dict(mode="insufficient", n_bloc=len(local))
+        return dict(zip((f"p{p}" for p in EYE_PERCENTILES), result), mode=mode, n_bloc=len(local))
+
+
+def _sign(value):
+    return (value > 0) - (value < 0)
+
+
+def _extreme(value, bounds):
+    if bounds and "p10" in bounds and bounds["p10"] < bounds["p90"]:
+        if value <= bounds["p10"]:
+            return "low"
+        if value >= bounds["p90"]:
+            return "high"
+    return None
+
+
+class EyeObserver:
+    """Independent, bounded closed-bar state for each GBPUSD timeframe."""
+    observe_only = True
+
+    def __init__(self, walls=None):
+        from core.v10.v10_htf_walls import HTFWalls
+
+        self.walls = HTFWalls(bounded=True) if walls is None else walls
+        self.series = {tf: deque(maxlen=20) for tf in EYE_SIGNATURES}
+        self.quantiles = {tf: ClosedBarQuantiles() for tf in EYE_SIGNATURES}
+        self.reference_blocks = {}
+        self.last_close = {}
+        self.h1_veto = None
+        self.eurgbp_veto = None
+        self.last_patterns = {}
+        self.tail_runs = defaultdict(dict)
+        self.last_spring = None
+        self.last_m30_pivots = {}
+
+    def _block_bounds(self, tf, open_stamp, names):
+        # Freeze the reference at the first bar of each UTC hour. Bars in
+        # that hour are added to the historical bucket for later sessions.
+        block = open_stamp // 3600
+        saved_block, cached = self.reference_blocks.get(tf, (None, {}))
+        if block != saved_block:
+            cached = {}
+            self.reference_blocks[tf] = block, cached
+        for name in names:
+            if name not in cached:
+                cached[name] = self.quantiles[tf].bounds(block % 24, name)
+        return {name: cached[name] for name in names}
+
+    def feed(self, tf, bar, *, evaluate=True, record_wall=True):
+        from core.v10.v10_db_lens import COALITION_TFS, time_masks
+
+        stamp = bar["bar_end_ts"]
+        if stamp <= self.last_close.get(tf, 0):
+            return {}, []
+        self.last_close[tf] = stamp
+        if record_wall:
+            self.walls.append(tf, bar)
+        if tf not in self.series:
+            return {}, []
+        history = self.series[tf]
+        quantiles = self.quantiles[tf]
+        hour = datetime.fromtimestamp(bar["ts_utc"], timezone.utc).hour
+        metrics = {}
+        forces = bar["forces"]
+        if "gbp" not in forces or "usd" not in forces:
+            history.clear()
+            self.tail_runs[tf].clear()
+            if tf == "h1":
+                self.h1_veto = None
+            if tf == "m15":
+                self.eurgbp_veto = None
+            if tf in {"m5", "m15"} and bar["tick_volume"] is not None:
+                volume = bar["tick_volume"]
+                if evaluate:
+                    metrics["quantiles"] = self._block_bounds(tf, bar["ts_utc"], ("tick_volume",))
+                quantiles.append(hour, {"tick_volume": volume})
+            return metrics, []
+        interval = TF_SECONDS[tf]
+        gap = stamp - history[-1]["bar_end_ts"] if history else 0
+        if gap > interval:
+            self.tail_runs[tf].clear()
+            if tf in {"m1", "m5", "m15", "m30"} and gap > 6 * interval:
+                history.clear()
+        previous = history[-1] if history and gap <= interval else None
+        gu = forces["gbp"] - forces["usd"]
+        sample = dict(forces, gu=gu)
+        if tf in COALITION_TFS:
+            if len(forces) != len(CURRENCIES):
+                history.clear()
+                return {}, []
+            if evaluate:
+                metrics.update(simplex_geometry(forces))
+            span = max(forces.values()) - min(forces.values())
+            without_usd = [value for c, value in forces.items() if c != "usd"]
+            sample.update(span8=span, span8_ex_usd=max(without_usd) - min(without_usd))
+        if tf in {"m5", "m15"} and bar["tick_volume"] is not None:
+            sample["tick_volume"] = bar["tick_volume"]
+        delta = {c: forces[c] - previous["forces"][c] for c in forces} if previous else {}
+        if previous:
+            delta["gu"] = gu - previous["g_u"]
+            sample.update({f"d_{key}": value for key, value in delta.items()})
+            if tf in {"h1", "m30"}:
+                for currency in ("aud", "nzd"):
+                    sample[f"d_{currency}_usd"] = delta[currency] - delta["usd"]
+        point = dict(bar, g_u=gu, d_force=delta, span8=sample.get("span8"),
+                     span8_ex_usd=sample.get("span8_ex_usd"))
+        if tf == "h1":
+            self.h1_veto = abs(gu) <= 5.0
+        contradiction = None
+        if tf == "m15":
+            contradiction = self._eurgbp_contradiction(point, previous)
+            self.eurgbp_veto = contradiction is not None
+        bounds = {}
+        keys = ["gbp", "usd", "d_gbp", "d_usd", "d_gu"]
+        if tf == "h1":
+            keys.extend(("span8", "span8_ex_usd"))
+        if tf in {"m5", "m15"}:
+            keys.append("tick_volume")
+        if tf in COALITION_TFS:
+            keys.extend(c for c in CURRENCIES if c not in LEVEL_CURRENCIES)
+        if tf in {"h1", "m30"}:
+            keys.extend(("d_aud_usd", "d_nzd_usd"))
+        if evaluate:
+            bounds = self._block_bounds(tf, bar["ts_utc"], keys)
+        else:
+            bounds = self._block_bounds(tf, bar["ts_utc"], LEVEL_CURRENCIES)
+        levels = {}
+        bends, persistence = {}, {}
+        point.update(quantiles=bounds)
+        for c in LEVEL_CURRENCIES:
+            tail = _extreme(forces[c], bounds.get(c))
+            old_tail, count = self.tail_runs[tf].get(c, (None, 0))
+            count = (count + 1 if tail == old_tail else 1) if tail else 0
+            self.tail_runs[tf][c] = tail, count
+            velocity_tail = _extreme(delta.get(c, 0), bounds.get(f"d_{c}")) if delta else None
+            if old_tail and ((old_tail, velocity_tail) in {("high", "low"), ("low", "high")}):
+                bends[c] = dict(level=old_tail, velocity=velocity_tail)
+            elif count >= 2:
+                persistence[c] = dict(level=tail, bars=count)
+            if tail:
+                levels[c] = tail
+        detected = []
+        if evaluate:
+            metrics.update(g_u=gu, d_force=delta, quantiles=bounds, dynamic_extreme=levels,
+                           extreme_bend=bends, extreme_persistence=persistence)
+            wall = self.walls.at(stamp, bar["close"], _sign(gu))
+            metrics.update(wall)
+            prior = list(history)
+            event_context = self._pattern(tf, point, prior, wall, levels)
+            if event_context is not None:
+                self.last_patterns[tf] = stamp
+                if tf in {"m15", "m30", "h1"}:
+                    event_context["cascade"] = self._cascade(tf, stamp)
+                detected.append((EYE_SIGNATURES[tf], event_context))
+            detected.extend(self._archive_patterns(tf, point, prior, wall, contradiction))
+        history.append(point)
+        quantiles.append(hour, sample)
+        if not evaluate:
+            return {}, []
+        masks = time_masks(stamp)
+        common = dict(status="OBSERVATION_ONLY", observe_only=True, timeframe=tf.upper(),
+                      tf_chart=tf.upper(), tf_fatman=tf.upper(), symbol="GBPUSD", ts_utc=stamp,
+                      bar_open_ts=bar["ts_utc"], close=bar["close"], g_u=gu,
+                      veto_cong_h1=self.h1_veto if self.last_close.get("h1", 0) <= stamp else None,
+                      veto_contradiction_eurgbp=(
+                          self.eurgbp_veto if self.last_close.get("m15", 0) <= stamp else None),
+                      **masks, **wall)
+        events = []
+        if tf == "h1" and self.h1_veto:
+            events.append(dict(common, signature="VETO_CONG_H1", details={"threshold": 5.0}))
+        for signature, event_context in detected:
+            details = dict(event_context, d_force=delta, sdi_quality=bar["sdi_quality"],
+                           extreme_persistence=persistence, extreme_bend=bends)
+            events.append(dict(common, signature=signature, details=details))
+        return metrics, events
+
+    def _pattern(self, tf, point, history, wall, levels):
+        from core.v10.v10_htf_walls import PIP, near_price_levels
+        bounds = point["quantiles"]
+        forces = point["forces"]
+        gu = point["g_u"]
+        d = point["d_force"]
+        if not history or not d and tf != "h1":
+            return None
+        prev = history[-1]
+        old = prev["d_force"]
+        if tf == "h4":
+            return self._h4(point, history, wall)
+        if tf == "h1":
+            span_keys = ("span8", "span8_ex_usd")
+            recent = [bar for bar in history if point["bar_end_ts"] - bar["bar_end_ts"] <= 12 * 3600]
+            if not recent:
+                return None
+            preceding = {key: max(bar[key] for bar in recent) for key in span_keys}
+            for key in span_keys:
+                reference = bounds[key]
+                if ("p15" not in reference or not point[key] <= reference["p15"] < reference["p75"]
+                        or preceding[key] < reference["p75"]):
+                    return None
+            usd = [bar["forces"]["usd"] for bar in history[-11:]] + [forces["usd"]]
+            jpy = [bar["forces"]["jpy"] for bar in history[-11:]] + [forces["jpy"]]
+            from statistics import StatisticsError, correlation
+
+            try:
+                corr = correlation(usd, jpy)
+            except StatisticsError:
+                corr = None
+            return dict(span8=point["span8"], span8_ex_usd=point["span8_ex_usd"],
+                        max_prev_12h=preceding, span_quantiles={key: bounds[key] for key in span_keys},
+                        usd_jpy_correlation=corr, usd_jpy_gap=forces["usd"] - forces["jpy"])
+        if tf == "m30":
+            return self._m30(point, history)
+        if tf == "m15":
+            velocity = bounds["d_gu"]
+            threshold = max(2.0, 0.5 * max(abs(velocity.get("p10", 0)), abs(velocity.get("p90", 0))))
+            differential = (d["gbp"] * d["usd"] > 0 and abs(gu) > abs(prev["g_u"]) and
+                            abs(d["gu"]) > abs(old.get("gu", 0)) and abs(d["gu"]) >= threshold)
+            opening, close, high, low = (point[k] for k in ("open", "close", "high", "low"))
+            rejected = None
+            if levels and None not in (opening, high, low) and high > low:
+                bend = any(old.get(c, 0) * d[c] < 0 and abs(old[c] - d[c]) >= 2 for c in ("gbp", "usd"))
+                for side, wick in ((1, min(close, opening) - low), (-1, high - max(close, opening))):
+                    if side * (close - opening) < 0 or wick < PIP:
+                        continue
+                    near = near_price_levels(wall, point, 12, side)
+                    rejected = next((name for _, name, level in near if side * (close - level) > 0
+                                     and (bend or wick > abs(close - opening))
+                                     and (low <= level <= high or wick >= 2 * PIP)), None)
+                    if rejected:
+                        break
+            if rejected or differential:
+                return dict(extremes=levels, chute_differentielle=differential, delta_gu_seuil=threshold,
+                            pic_extreme_mur=rejected is not None, rejet_mur=rejected,
+                            eur_gbp=forces["eur"] - forces["gbp"], contradiction_eur_gbp=self.eurgbp_veto)
+            return None
+        if tf == "m5":
+            sign = _sign(gu)
+            recent = [_sign(bar["g_u"]) for bar in history[-5:] if bar["g_u"]]
+            recross = bool(sign and recent and recent[-1] != sign and sign in recent[:-1])
+            vol = point["tick_volume"]
+            previous_vol = prev["tick_volume"]
+            vol_bounds = bounds["tick_volume"]
+            prev_bounds = prev.get("quantiles", {}).get("tick_volume", vol_bounds)
+            release = (vol is not None and previous_vol is not None and
+                       _extreme(previous_vol, prev_bounds) == "low" and
+                       _extreme(vol, vol_bounds) == "high")
+            if recross or release:
+                distance = wall["dist_mur_in_dir_pips"]
+                return dict(recross=recross, volume_release=release,
+                            blocked_by_wall=distance is not None and distance < 10)
+            return None
+        if tf == "m1":
+            return self._m1(point, history)
+        return None
+
+    def _cascade(self, tf, stamp):
+        """Link timestamps of observed stages. Forces stay in their own timeframe."""
+        order = ("m5", "m15", "m30", "h1")
+        chain = [(tf.upper(), stamp)]
+        latest = stamp
+        for slot in reversed(order[:order.index(tf)]):
+            observed = self.last_patterns.get(slot)
+            if observed is None or not stamp - 3600 <= observed <= latest:
+                break
+            chain.append((slot.upper(), observed))
+            latest = observed
+        return dict(reversed(chain))
+
+    @staticmethod
+    def _h4(point, history, wall):
+        from core.v10.v10_htf_walls import near_price_levels
+
+        prev = history[-1]
+        sign = _sign(point["g_u"])
+        if not sign or sign != _sign(prev["g_u"]):
+            return None
+        d, old = point["d_force"], prev["d_force"]
+        if not old or old["gbp"] * d["gbp"] >= 0 or old["usd"] * d["usd"] <= 0:
+            return None
+        near = near_price_levels(wall, point, 10, sign)
+        if not near or point["open"] is None or sign * (point["close"] - point["open"]) <= 0:
+            return None
+        rejected = next((name for _, name, level in near if sign * (point["close"] - level) > 0), None)
+        if rejected is None:
+            return None
+        leg = [bar["close"] for bar in history[-4:]] + [point["close"]]
+        high, low = max(leg), min(leg)
+        base = low + (0.33 if sign > 0 else 0.67) * (high - low)
+        return dict(gbp_bend_before_usd=True, rejected_level=rejected, direction=sign,
+                    staircase_closes=leg, base_67=base, base_67_held=sign * (point["close"] - base) >= 0)
+
+    def _m30(self, point, history):
+        bars = history[-19:] + [point]
+        for currency in ("usd", "gbp"):
+            for side in (-1, 1):
+                values = [side * b["forces"][currency] for b in bars]
+                pivots = [i for i in range(1, len(bars) - 1)
+                          if values[i] < values[i - 1] and values[i] < values[i + 1]]
+                if len(pivots) < 2:
+                    continue
+                a, b = pivots[-2:]
+                age = len(bars) - 1 - b
+                if not 1 <= age <= 3 or values[b] <= values[a]:
+                    continue
+                price_side = side if currency == "gbp" else -side
+                price_key = "low" if price_side > 0 else "high"
+                left_price, right_price = [bars[i][price_key] if bars[i][price_key] is not None
+                                           else bars[i]["close"] for i in (a, b)]
+                if price_side * (right_price - left_price) >= 0:
+                    continue
+                expected = price_side
+                coordinated = set()
+                for before, after in zip(bars[max(0, b - 1):-1], bars[max(0, b - 1) + 1:]):
+                    for c in CURRENCIES:
+                        direction = expected * (-1 if c in {"usd", "jpy", "chf"} else 1)
+                        if direction * before["d_force"].get(c, 0) < 0 < direction * after["d_force"].get(c, 0):
+                            coordinated.add(c)
+                pivot_key = (currency, side)
+                pivot_time = bars[b]["bar_end_ts"]
+                if len(coordinated) >= 3 and self.last_m30_pivots.get(pivot_key) != pivot_time:
+                    self.last_m30_pivots[pivot_key] = pivot_time
+                    return dict(currency=currency, direction=expected,
+                                pivots_utc=[bars[i]["bar_end_ts"] for i in (a, b)],
+                                pivot_forces=[bars[i]["forces"][currency] for i in (a, b)],
+                                pivot_prices=[left_price, right_price], coordinated=sorted(coordinated),
+                                confirmation_bars=age)
+        return None
+
+    def _m1(self, point, history):
+        from core.v10.v10_db_lens import time_masks
+
+        stamp = point["bar_end_ts"]
+        if not (420 <= stamp % 86400 // 60 < 1020) or len(history) < 8:
+            return None
+        for transition in range(3):
+            run_end = len(history) - transition
+            run = history[max(0, run_end - 8):run_end]
+            if len(run) < 8 or stamp - run[-1]["bar_end_ts"] != (transition + 1) * 60:
+                continue
+            if not any(all(direction * b["d_force"].get("gbp", 0) > 0 and
+                           direction * b["d_force"].get("usd", 0) > 0 for b in run[1:])
+                       for direction in (-1, 1)):
+                continue
+            if any(b["high"] is None or b["low"] is None for b in run):
+                continue
+            high, low = max(b["high"] for b in run), min(b["low"] for b in run)
+            width = round((high - low) * 10000, 8)
+            if width > 5.5 or (self.last_spring is not None and run[0]["bar_end_ts"] <= self.last_spring):
+                continue
+            d = point["d_force"]
+            gu, last_gu = point["g_u"], history[-1]["g_u"]
+            crossed = gu * last_gu < 0
+            price_break = point["close"] < low or point["close"] > high
+            acceleration = abs(d["gu"]) >= max(4.0, 2 * max(abs(b["d_force"]["gu"]) for b in run[1:]))
+            split = d["gbp"] * d["usd"] <= 0 and (price_break or abs(gu - run[-1]["g_u"]) >= 3)
+            if crossed or split or acceleration:
+                if point["is_wmr_fix"] and not crossed and not time_masks(stamp + 60)["is_wmr_fix"]:
+                    return None
+                self.last_spring = stamp
+                return dict(parallel_bars=7, transition_bars=transition, range_pips=width,
+                            prior_gu_range=[min(b["g_u"] for b in run), max(b["g_u"] for b in run)],
+                            direction=_sign(d["gu"]), veto_wmr_fix=point["is_wmr_fix"],
+                            post_fix_armed=point["post_fix_armed"])
+        return None
+
+
+    def _archive_patterns(self, tf, point, history, wall, contradiction):
+        from core.v10.v10_htf_walls import near_price_levels
+
+        if not history or not point["d_force"]:
+            return []
+        distance = wall["dist_mur_pips"]
+        near = distance is not None and distance <= 10
+        events = []
+        if tf in ARCHIVE_TFS[S7]:
+            details = self._repulsion(tf, point, history, near)
+            if details:
+                events.append((S7, details))
+        if tf in ARCHIVE_TFS[S8]:
+            zone = near or bool(near_price_levels(wall, point, 10))
+            details = (self._parallel_ascent(point, history, zone) if tf == "m5" else
+                       self._rotation(point, history, zone, tf))
+            if details:
+                events.append((S8, details))
+        if tf in {"m30", "h1"}:
+            details = self._oceanic_precursor(point, history[-1], near)
+            if details:
+                events.append((S9, details))
+        if contradiction:
+            events.extend(((S9, contradiction), (EURGBP_VETO, contradiction)))
+        return events
+
+    def _repulsion(self, tf, point, history, near):
+        details = {}
+        prev = history[-1]
+        sign = _sign(point["g_u"])
+        if len(history) >= 2 and sign and sign == _sign(history[-2]["g_u"]):
+            before = history[-2]
+            axis = all(abs(prev["forces"][c] - 50) <= 4 for c in LEVEL_CURRENCIES)
+            previous_wall = self.walls.at(prev["bar_end_ts"], prev["close"])["dist_mur_pips"]
+            entry = abs(before["g_u"]) - abs(prev["g_u"])
+            exit_gap = abs(point["g_u"]) - abs(prev["g_u"])
+            if ((axis or near or (previous_wall is not None and previous_wall <= 10)) and
+                    0 <= sign * prev["g_u"] <= 4 and entry >= 5 and exit_gap >= 5):
+                details["repulsion"] = dict(axis_50=axis, gaps=[b["g_u"] for b in (before, prev, point)])
+        if near and len(history) >= 3:
+            for price_key, direction in (("low", 1), ("high", -1)):
+                prior = [b for b in history[-6:] if b.get(price_key) is not None]
+                if not prior or point.get(price_key) is None:
+                    continue
+                pivot = min(prior, key=lambda b: direction * b[price_key])
+                if point["bar_end_ts"] - pivot["bar_end_ts"] < 3 * TF_SECONDS[tf]:
+                    continue
+                gbp = point["forces"]["gbp"] - pivot["forces"]["gbp"]
+                usd = point["forces"]["usd"] - pivot["forces"]["usd"]
+                if (direction * point[price_key] < direction * pivot[price_key] and
+                        direction * gbp >= 5 and direction * usd <= -5):
+                    details["dual_force"] = dict(extreme=price_key, prior_pivot_utc=pivot["bar_end_ts"],
+                                                 delta_gbp=gbp, delta_usd=usd)
+                    break
+        return details
+
+    @staticmethod
+    def _cross_direction(point, prev):
+        side = _sign(point["g_u"])
+        return side if side and side * prev["g_u"] <= 0 else 0
+
+    @classmethod
+    def _parallel_ascent(cls, point, history, near):
+        if not near or len(history) < 6:
+            return None
+        side = cls._cross_direction(point, history[-1])
+        if not side:
+            return None
+        tight = []
+        for bar in (history[-1], point):
+            eur = bar.get("eur_local")
+            if eur is not None:
+                values = [bar["forces"]["gbp"], bar["forces"]["usd"], eur]
+                tight.append(max(values) - min(values))
+        if not tight or min(tight) > 3:
+            return None
+        candidates = history[:-5]
+        start = min(candidates, key=lambda bar: -side * bar["forces"]["usd"])
+        leg = history[history.index(start):] + [point]
+        usd_delta = point["forces"]["usd"] - start["forces"]["usd"]
+        price_delta = point["close"] - start["close"]
+        if -side * usd_delta < 20 or -side * price_delta <= 0:
+            return None
+        progressing = sum(-side * (b["close"] - a["close"]) > 0 for a, b in zip(leg, leg[1:]))
+        if progressing < (.55 * (len(leg) - 1)):
+            return None
+        return dict(ascension_parallele=True, usd_delta=usd_delta, price_delta_pips=round(price_delta * 10000, 2),
+                    bars=len(leg), gap_gbp_eur_usd=min(tight), direction=side,
+                    cross="baissier" if side < 0 else "haussier")
+
+    @staticmethod
+    def _rotation(point, history, near, tf):
+        prev = history[-1]
+        level = point["quantiles"]["chf"]
+        recent_peak = next((b for b in reversed(history[-3:]) if
+                            _extreme(b["forces"]["chf"], b.get("quantiles", {}).get("chf", level)) == "high"), None)
+        bend = prev["d_force"].get("gbp", 0) * point["d_force"]["gbp"] < 0
+        if recent_peak is not None and bend and abs(point["d_force"]["gbp"]) >= 2 and (near or tf == "h1"):
+            return dict(rotation="pic_chf_puis_pliure_gbp", chf_peak=recent_peak["forces"]["chf"],
+                        chf_peak_utc=recent_peak["bar_end_ts"])
+        if (near and max(prev["forces"], key=prev["forces"].get) == "aud" and
+                max(point["forces"], key=point["forces"].get) == "gbp"):
+            return dict(rotation="aud_vers_gbp", aud=point["forces"]["aud"], gbp=point["forces"]["gbp"])
+        return None
+
+    @staticmethod
+    def _oceanic_precursor(point, prev, near):
+        if not near:
+            return None
+        current = point["forces"]
+        gbp_tail = _extreme(current["gbp"], point["quantiles"]["gbp"])
+        for c in ("aud", "nzd"):
+            prior_gap = prev["forces"][c] - prev["forces"]["usd"]
+            gap = current[c] - current["usd"]
+            direction = _sign(gap)
+            spread_velocity = gap - prior_gap
+            velocity = _extreme(spread_velocity, point["quantiles"][f"d_{c}_usd"])
+            if (direction and direction * prior_gap <= 0 and
+                    (velocity, gbp_tail) == (("high", "low") if direction > 0 else ("low", "high"))):
+                return dict(domino_precurseur=True, currency=c, before=prior_gap, after=gap,
+                            velocity=spread_velocity, gbp_extreme=gbp_tail)
+        return None
+
+    @classmethod
+    def _eurgbp_contradiction(cls, point, prev):
+        if prev is None:
+            return None
+        side = cls._cross_direction(point, prev)
+        eg = point["forces"]["eur"] - point["forces"]["gbp"]
+        if side and side * eg >= 20:
+            return dict(veto_contradiction_eurgbp=True, e_g=eg, previous_g_u=prev["g_u"],
+                        threshold=20.0)
+        return None

@@ -7,12 +7,14 @@ Architecture: Consomme ZMQ 5555, produit décisions + paper trades, loggue CoT +
 
 from __future__ import annotations
 
+import argparse
 import asyncio
-from contextlib import suppress
+from contextlib import closing, suppress
 import json
 import logging
 import os
 import random
+import sqlite3
 import sys
 import time
 import uuid
@@ -30,7 +32,7 @@ if TYPE_CHECKING:
     from core.v10.v10_fatman_v21 import CurrencyForce
 
 from core.v10.v10_cortex_observer import (
-    CortexObserver, ObserverConfig, create_observer,
+    CortexObserver, EyeObserver, ObserverConfig, TF_SECONDS, create_observer,
     observer_output_dir, observer_ledger_path, finite_number, valid_bar_time,
 )
 
@@ -96,6 +98,7 @@ class CortexConfig:
     zmq_rcvhwm: int = 1000
     bootstrap_db_path: Optional[str] = field(default_factory=observer_bootstrap_db_path)
     heartbeat_sec: float = field(default_factory=lambda: float(os.environ.get("V10_CORTEX_HEARTBEAT_SEC", "300")))
+    enable_telegram: bool = False
 
     def __post_init__(self):
         if not self.observe_only:
@@ -580,6 +583,11 @@ class CortexLive:
         # Observer (Zone 1, Vase 4) - Pure cognitive observer
         self.observer: Optional[CortexObserver] = None
         if config.observe_only:
+            from core.v10.v10_alert_router import AlertRouter
+
+            self.eye = EyeObserver()
+            self.alert_router = AlertRouter(Path(config.output_dir) / "oeil_alertes.jsonl",
+                                            enable_telegram=config.enable_telegram)
             obs_config = ObserverConfig(
                 zmq_sub_addr=config.zmq_sub_addr,
                 topics=config.topics,
@@ -605,6 +613,55 @@ class CortexLive:
             "start_time": time.time(),
         }
 
+    def _bootstrap_eye(self, source):
+        from core.v10.v10_db_lens import HISTORY_DAYS, cold_snapshot, load_bars, open_readonly
+
+        if not Path(source).is_file():
+            return self.observer.bootstrap_from_closed_db(source)
+        try:
+            with cold_snapshot(source) as snapshot:
+                loaded = self.observer.bootstrap_from_closed_db(snapshot)
+                if self.observer._stop_event.is_set() or "GBPUSD" not in self.observer.symbols:
+                    return loaded
+                end = int(time.time())
+                with closing(open_readonly(snapshot)) as conn:
+                    for tf in HISTORY_DAYS:
+                        if tf not in self.observer.timeframes:
+                            continue
+                        start = end - HISTORY_DAYS[tf] * 86400
+                        for bar in load_bars(conn, tf, start, end):
+                            if self.observer._stop_event.is_set():
+                                return loaded
+                            self.eye.feed(tf, bar, evaluate=False)
+                return loaded
+        except (OSError, sqlite3.Error):
+            logging.warning("Copie froide du Cortex indisponible")
+            return {}
+
+    def _observe_message(self, topic, data):
+        from core.v10.v10_db_lens import make_bar
+
+        self.observer.process_message(topic, data)
+        if isinstance(topic, bytes):
+            try:
+                topic = topic.decode()
+            except UnicodeError:
+                return
+        prefix, _, tf = topic.partition(".")
+        tf = tf.lower()
+        if (prefix != "closed" or tf not in TF_SECONDS or tf not in self.observer.timeframes or
+                "GBPUSD" not in self.observer.symbols or str(data.get("symbol", "")).upper() != "GBPUSD"):
+            return
+        bar = make_bar(data, tf, live=True)
+        if bar is None:
+            return
+        _, events = self.eye.feed(tf, bar)
+        for event in events:
+            try:
+                self.alert_router.route(event)
+            except OSError:
+                logging.exception("Journal du veilleur indisponible")
+
     async def start(self):
         self.running = True
         try:
@@ -612,7 +669,7 @@ class CortexLive:
                 loaded = {}
                 if self.observer.config.bootstrap_db_path:
                     self._observer_task = asyncio.create_task(asyncio.to_thread(
-                        self.observer.bootstrap_from_closed_db, self.observer.config.bootstrap_db_path))
+                        self._bootstrap_eye, self.observer.config.bootstrap_db_path))
                     try:
                         loaded = await asyncio.shield(self._observer_task)
                     finally:
@@ -666,6 +723,8 @@ class CortexLive:
                 self._observer_task = None
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+            if self.observer and self.alert_router.worker is not None:
+                await asyncio.to_thread(self.alert_router.wait_closed)
 
     async def _heartbeat(self):
         while self.running:
@@ -696,7 +755,7 @@ class CortexLive:
             return
         if self.config.observe_only:
             # One sequential worker keeps disk I/O off the asyncio event loop.
-            self._observer_task = asyncio.create_task(asyncio.to_thread(self.observer.process_message, topic, data))
+            self._observer_task = asyncio.create_task(asyncio.to_thread(self._observe_message, topic, data))
             try:
                 await asyncio.shield(self._observer_task)
             finally:
@@ -1023,6 +1082,7 @@ class CortexLive:
         if not self.zmq_ctx.closed:
             self.zmq_ctx.term()
         if self.observer:
+            self.alert_router.close()
             self.observer.stop()
         logging.info("Cortex Live stopped")
 
@@ -1039,14 +1099,14 @@ def setup_logging():
     )
 
 
-async def main():
+async def main(*, enable_telegram=False):
     setup_logging()
 
-    config = CortexConfig()
+    from core.v10.v10_db_lens import default_source_db
 
-    # Ensure log directory exists
-    if not config.observe_only:
-        Path(config.cot_log_path).parent.mkdir(parents=True, exist_ok=True)
+    config = CortexConfig(observe_only=True, enable_telegram=enable_telegram, bootstrap_db_path=(
+        os.environ.get("V10_CORTEX_BOOTSTRAP_DB", str(default_source_db())) or None
+    ))
 
     cortex = CortexLive(config)
 
@@ -1064,13 +1124,17 @@ async def main():
     return 0
 
 
-def _run_main():
+def _run_main(argv=None):
+    parser = argparse.ArgumentParser(description="Cortex V10 en observation")
+    parser.add_argument("--enable-telegram", action="store_true", help="Activer les alertes Telegram")
+    options = parser.parse_args([] if argv is None else argv)
+    task = main(enable_telegram=True) if options.enable_telegram else main()
     if sys.platform == "win32":
         if sys.version_info >= (3, 12):
-            return asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)
+            return asyncio.run(task, loop_factory=asyncio.SelectorEventLoop)
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-    return asyncio.run(main())
+    return asyncio.run(task)
 
 
 if __name__ == "__main__":
-    sys.exit(_run_main())
+    sys.exit(_run_main(sys.argv[1:]))

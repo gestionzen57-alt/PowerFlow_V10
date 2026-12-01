@@ -235,3 +235,13 @@ Préchauffage SQLite en lecture seule et interruptible, avec normalisation UTC e
   - `V10_EA.mq4` — `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c`
   - `V10_EA.ex4` — `80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f`
   - `v10_bridge_v11.py` — `f9e72669e3364f7379464cff57ebed6b2a65a73c0acbd3758943782c2f902ddc`
+
+## 2026-12-01 — Zone 1 · Mon Œil à Travers la DB
+
+Le lot est limité à la lecture des clôtures, aux diagnostics par unité de temps et au veilleur en `observe_only=True`. Les fichiers R9/R10 et les processus live sont préservés. L'audit du Compte B sert de recette sur la copie froide certifiée.
+
+La recette du 1er décembre donne 27 pins. Ouverture → clôture UTC pour les exemples calibrés. S1 H4 10h00 → 14h00, S4 M15 10h30 → 10h45, S5 M5 15h05 → 15h10, S6 M1 16h04 → 16h05 et S8 M5 10h45 → 10h50. S2 H1 et S3 M30 figurent aussi dans l'export. Le 30 novembre, la Chute Différentielle autonome ressort à la clôture M15 de 13h15 UTC.
+
+La suite complète sous Windows avec `PYTHONUTF8=1` donne 1 539 réussites, 162 ignorés et l'échec préexistant du test historique du Bridge (`KeyError: 'gbp'`, référence `3655303`). Les 36 tests du lot passent, dont les tests DST, le préchauffage v2.0.0/W1, la reprise sur `PermissionError` et le worker Telegram simulé.
+
+Reprise depuis `D:/Projet/V10/scripts/v10_ouvrir_oeil_db.bat` ou l'export froid daté. Conserver les exemples confirmés comme pistes et rouvrir séparément le test historique du Bridge si son contrat doit évoluer.
