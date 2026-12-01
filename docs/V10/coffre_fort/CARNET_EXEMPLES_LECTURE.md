@@ -106,4 +106,23 @@ Les valeurs ci-dessous proviennent des notes de séance ; aucun digest tiré d'u
 
 ---
 
+---
+
+### Exemple #06 (Archive) — Séance 2026-12-01 (hors compteur Double Aveugle · Avalement H4 1.30380, Relais Décalé & Ascension Parallèle Divergente M5)
+
+**Postulat Søn.** Chaque séance est unique par son volume, sa volatilité et ses coalitions. La lecture a posteriori affine l’anticipation sans figer de règle binaire.
+
+Les observations ci-dessous sont consignées par TF. Les horodatages suivent l’heure MT4 (GMT+2), sauf la clôture H4 explicitement donnée en heure de Paris.
+
+| TF | Observations de séance |
+|---|---|
+| **D1** | Relais parallèles de CHF (`33.57` le `20/11`) vers AUD (`16.35 → 24.31` le `26/11`), descente USD/JPY/EUR et pliage CHF le `30/11`. |
+| **H4** | Doji de `23.2p` et multi-nœud de quatre devises sur `1.6 pt` (`30/11 16h`). Sommet USD `61.7` à `04h`. Avalement clôturé à `15h00 Paris` à `1.30380`, sous le socle 67 % à `1.30747`. |
+| **H1** | Cycle 5 contre 3 et nœud `02h–03h`. Pic précurseur CHF `73.2` à `12h` et plancher haut CAD `34.9`. |
+| **M30** | Épuisement décalé à `12h30` (`GBP 80.3`, prix `1.30925`), puis remontée en bloc USD/JPY/CAD à `14h00`. |
+| **M15** | Rotation des leaders AUD `85.7` → GBP `86.9` à `12h30–12h45`. Descente parallèle CHF/AUD, avec recroisement à `13h15`. Pin bar à `16h00` (`L=1.30279`, `C=1.30368`, mèche `8.9p`). |
+| **M5** | Bornes dynamiques `~86–89` et `~7–15`. Ascension Parallèle Divergente à `10h45–12h30` (USD `12.23 → 62.68`), puis nœud GBP/EUR/USD à `12h40` (`1.73 pt`) et double croisement à `12h45` (`1.30852`). MFE `+14.1p` à `+30m` et `+50.8p` à `+180m`, MAE `-0.1p`. |
+
+**Statut : PISTES.** Les observations M5 sont issues de la lecture rétrospective consignée dans les notes de séance. Le compteur Double Aveugle reste à **1/10**.
+
 *Prochaines entrées : ajouter au fil de l'eau, respecter le format Rituel Double Aveugle. Compteur Double Aveugle maintenu à **1/10** (Exemple #01 = Séance 2026-11-30 VALIDÉE).*

@@ -2,7 +2,7 @@
 r"""
 V10 News Ledger — Vase 2 : Registre Macro Tier-1 Live + Replay
 Récupère le flux économique hebdomadaire public (ForexFactory / Faireconomy),
-filtre GBP/USD/EUR + impact High + Holiday, injecte fenêtres fixes WMR_FIX/ROLLOVER,
+filtre les 8 devises majeures et les impacts High/Holiday, injecte fenêtres fixes WMR_FIX/ROLLOVER,
 persiste idempotent dans D:\Backup_V10\v10_news_ledger.json.
 """
 from __future__ import annotations
@@ -22,7 +22,8 @@ from pathlib import Path
 BACKUP_ROOT = Path("D:/Backup_V10")
 LEDGER_PATH = BACKUP_ROOT / "v10_news_ledger.json"
 
-TIER1_CURRENCIES = {"GBP", "USD", "EUR"}
+# 8 devises majeures — rétrocompatible : GBP/USD/EUR étaient Tier-1 historiques
+TIER1_CURRENCIES = {"GBP", "USD", "EUR", "JPY", "CAD", "CHF", "AUD", "NZD"}
 TIER1_IMPACTS = {"High", "Holiday"}
 
 # Fenêtres fixes quotidiennes UTC
@@ -96,8 +97,14 @@ def parse_event_time(date_str: str | None, time_str: str | None = None) -> datet
         return None
 
 
+def resolve_scope(event: dict) -> str:
+    """Classe les fenêtres fixes et GBP/USD dans CORE, les autres devises dans BASKET."""
+    currency = str(event.get("currency") or "").strip().upper()
+    return "core_pair" if event.get("source") == "fixed_window" or currency in {"GBP", "USD"} else "basket_sismograph"
+
+
 def is_tier1_event(event: dict) -> bool:
-    """Filtre strict : devises GBP/USD/EUR + impact High/Holiday."""
+    """Filtre strict : 8 devises majeures et impacts High/Holiday."""
     if not isinstance(event, dict):
         return False
     currency = (event.get("currency") or event.get("country") or "").upper()
@@ -112,9 +119,10 @@ def normalize_event(event: dict) -> dict | None:
     dt = parse_event_time(event.get("date", ""), event.get("time", ""))
     if not dt:
         return None
-    return {
+    currency = (event.get("currency") or event.get("country") or "").upper()
+    normalized = {
         "event_utc": dt.isoformat().replace("+00:00", "Z"),
-        "currency": (event.get("currency") or event.get("country") or "").upper(),
+        "currency": currency,
         "title": (event.get("title") or event.get("event") or "").strip(),
         "impact": (event.get("impact") or "").capitalize(),
         "actual": event.get("actual") or "",
@@ -122,6 +130,8 @@ def normalize_event(event: dict) -> dict | None:
         "previous": event.get("previous") or "",
         "source": "faireconomy",
     }
+    normalized["scope"] = resolve_scope(normalized)
+    return normalized
 
 
 def inject_fixed_windows(base_date: datetime) -> list[dict]:
@@ -132,7 +142,7 @@ def inject_fixed_windows(base_date: datetime) -> list[dict]:
         end_h, end_m = map(int, fw["end"].split(":"))
         start_dt = base_date.replace(hour=start_h, minute=start_m, second=0, microsecond=0, tzinfo=timezone.utc)
         end_dt = base_date.replace(hour=end_h, minute=end_m, second=0, microsecond=0, tzinfo=timezone.utc)
-        windows.append({
+        event = {
             "event_utc": start_dt.isoformat().replace("+00:00", "Z"),
             "currency": fw["currency"],
             "title": fw["title"],
@@ -142,7 +152,9 @@ def inject_fixed_windows(base_date: datetime) -> list[dict]:
             "previous": "",
             "source": "fixed_window",
             "window_end_utc": end_dt.isoformat().replace("+00:00", "Z"),
-        })
+        }
+        event["scope"] = resolve_scope(event)
+        windows.append(event)
     return windows
 
 
@@ -166,11 +178,20 @@ def save_ledger(ledger: list[dict]) -> None:
 def sync_ledger() -> int:
     """Met à jour le ledger avec les événements de la semaine courante."""
     raw_events = fetch_economic_calendar()
+    existing = load_ledger()
+    backfilled = 0
+    for event in existing:
+        scope = resolve_scope(event)
+        if event.get("scope") != scope:
+            event["scope"] = scope
+            backfilled += 1
+
     if not raw_events:
-        print("[NewsLedger] Aucun flux récupéré (hors-ligne ou erreur), conservation ledger existant.")
+        if backfilled:
+            save_ledger(existing)
+        print(f"[NewsLedger] Aucun flux récupéré. Scopes mis à jour : {backfilled}")
         return 0
 
-    existing = load_ledger()
     existing_keys = {(e["event_utc"], e["currency"], e["title"]) for e in existing}
 
     # Déterminer la semaine courante (lundi 00:00 UTC)
@@ -200,47 +221,45 @@ def sync_ledger() -> int:
                 existing_keys.add(key)
                 new_count += 1
 
-    # Trier par date
-    existing.sort(key=lambda x: x["event_utc"])
-    save_ledger(existing)
-    print(f"[NewsLedger] Sync OK — {new_count} nouveaux événements ajoutés, total {len(existing)}")
+    if new_count or backfilled:
+        existing.sort(key=lambda event: parse_event_time(event["event_utc"]))
+        save_ledger(existing)
+    print(f"[NewsLedger] Sync OK — {new_count} nouveaux, {backfilled} scopes mis à jour, total {len(existing)}")
     return new_count
 
 
 def format_date_block(date_str: str, ledger: list[dict] | None = None) -> str:
-    """Affiche le bloc [MACRO & VETO] pour une date donnée (UTC + Paris)."""
+    """Affiche les événements Tier-1 des 8 devises et les fenêtres fixes du jour UTC."""
     if ledger is None:
         ledger = load_ledger()
-    try:
-        target = datetime.fromisoformat(date_str).replace(tzinfo=timezone.utc)
-    except Exception:
+    target = parse_event_time(date_str)
+    if target is None:
         print(f"[NewsLedger] Format date invalide: {date_str} (attendu YYYY-MM-DD)")
         return ""
 
     start = target.replace(hour=0, minute=0, second=0, microsecond=0)
     end = start + timedelta(days=1)
-
-    day_events = [e for e in ledger if isinstance(e, dict) and (dt := parse_event_time(e.get("event_utc"))) is not None and start <= dt < end]
-
-    if not day_events:
-        return f"[MACRO & VETO] {date_str} — Aucun événement Tier-1 / fenêtre fixe"
-
-    lines = [f"[MACRO & VETO] {date_str} UTC"]
-    for e in day_events:
-        dt = datetime.fromisoformat(e["event_utc"].replace("Z", "+00:00"))
+    lines = [f"[MACRO & VETO] {start:%Y-%m-%d} UTC"]
+    for event in ledger:
+        if not isinstance(event, dict):
+            continue
+        dt = parse_event_time(event.get("event_utc"))
+        if dt is None or not start <= dt < end:
+            continue
         utc_str = dt.strftime("%H:%M")
-        paris = paris_time(dt)
-        paris_str = paris.strftime("%H:%M %Z")
-        title = e["title"]
-        cur = e["currency"]
-        imp = e["impact"]
-        if e.get("source") == "fixed_window":
-            end_dt = datetime.fromisoformat(e["window_end_utc"].replace("Z", "+00:00"))
-            end_utc = end_dt.strftime("%H:%M")
-            lines.append(f"  {utc_str}–{end_utc} UTC ({paris_str}) | {cur} | {title} [{imp}] FIXED")
-        else:
-            lines.append(f"  {utc_str} UTC ({paris_str}) | {cur} | {title} [{imp}]")
-
+        paris_str = paris_time(dt).strftime("%H:%M %Z")
+        scope_label = "[CORE]" if resolve_scope(event) == "core_pair" else "[BASKET]"
+        fixed = event.get("source") == "fixed_window"
+        end_dt = parse_event_time(event.get("window_end_utc")) if fixed else None
+        if end_dt is not None:
+            utc_str += f"–{end_dt:%H:%M}"
+        fixed_label = " FIXED" if fixed else ""
+        lines.append(
+            f"  {utc_str} UTC ({paris_str}) | {event.get('currency', '')} | "
+            f"{event.get('title', '')} [{event.get('impact', '')}]{fixed_label} {scope_label}"
+        )
+    if len(lines) == 1:
+        return f"[MACRO & VETO] {start:%Y-%m-%d} — Aucun événement Tier-1 / fenêtre fixe"
     return "\n".join(lines)
 
 

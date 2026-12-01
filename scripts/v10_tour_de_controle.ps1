@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     V10 Tour de Contrôle — Lanceur 1-clic PowerShell
     Enchaîne --sync news + v10_cockpit_pack.py --live, affiche le cockpit dans la console
@@ -13,9 +13,17 @@ param(
 $ErrorActionPreference = "Stop"
 $env:PYTHONUTF8 = "1"
 
+# UTF-8 pour les commandes externes, y compris dans un hôte sans console.
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+try {
+    [Console]::InputEncoding = $OutputEncoding
+    [Console]::OutputEncoding = $OutputEncoding
+    chcp 65001 >$null
+}
+catch {}
+
 # Racine projet
 $ProjectRoot = "D:\Projet\V10"
-$ScriptsDir = Join-Path $ProjectRoot "scripts"
 $PythonExe = "python"
 
 # Vérifications
@@ -24,8 +32,17 @@ if (-not (Test-Path $ProjectRoot)) {
     exit 1
 }
 Set-Location -LiteralPath $ProjectRoot
-$gitRoot = & git rev-parse --show-toplevel
-if ($LASTEXITCODE -ne 0 -or $gitRoot.Replace('\', '/').TrimEnd('/') -ne $ProjectRoot.Replace('\', '/').TrimEnd('/')) {
+Get-Command git, $PythonExe -CommandType Application | Out-Null
+$previousErrorActionPreference = $ErrorActionPreference
+try {
+    $ErrorActionPreference = "Continue"
+    $gitRoot = & git rev-parse --show-toplevel
+    $exitCode = $LASTEXITCODE
+}
+finally {
+    $ErrorActionPreference = $previousErrorActionPreference
+}
+if ($exitCode -ne 0 -or ([string]$gitRoot).Replace('\', '/').TrimEnd('/') -ne $ProjectRoot.Replace('\', '/').TrimEnd('/')) {
     throw "Racine Git incorrecte: $gitRoot"
 }
 
@@ -36,8 +53,15 @@ Write-Host ""
 
 # 1. Sync News Ledger
 Write-Host "[1/2] Sync News Ledger (--sync)..." -ForegroundColor Yellow
-$newsResult = & $PythonExe -m scripts.v10_news_ledger --sync
-$exitCode = $LASTEXITCODE
+$previousErrorActionPreference = $ErrorActionPreference
+try {
+    $ErrorActionPreference = "Continue"
+    $newsResult = & $PythonExe -m scripts.v10_news_ledger --sync
+    $exitCode = $LASTEXITCODE
+}
+finally {
+    $ErrorActionPreference = $previousErrorActionPreference
+}
 if ($exitCode -ne 0) {
     Write-Warning "News sync a retourné un code non-zéro ($exitCode), continuation..."
 }
@@ -46,10 +70,17 @@ Write-Host ""
 
 # 2. Cockpit Pack --live
 Write-Host "[2/2] Génération Cockpit Pack (--live)..." -ForegroundColor Yellow
-$cockpitResult = & $PythonExe -m scripts.v10_cockpit_pack --live
-$exitCode = $LASTEXITCODE
+$previousErrorActionPreference = $ErrorActionPreference
+try {
+    $ErrorActionPreference = "Continue"
+    $cockpitResult = & $PythonExe -m scripts.v10_cockpit_pack --live
+    $exitCode = $LASTEXITCODE
+}
+finally {
+    $ErrorActionPreference = $previousErrorActionPreference
+}
 if ($exitCode -ne 0) {
-    Write-Error "Cockpit pack a échoué (code $exitCode)"
+    Write-Error "Cockpit pack a échoué (code $exitCode)" -ErrorAction Continue
     exit $exitCode
 }
 

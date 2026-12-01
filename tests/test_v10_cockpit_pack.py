@@ -5,7 +5,7 @@ import importlib.util
 import json
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -358,3 +358,133 @@ def test_raw_broker_boundary_normalized_before_day_filter(source):
         assert bars[-1]['ts_utc'] == START+23*3600
     finally:
         conn.close()
+
+
+# ===== NEW TESTS FOR 8 CURRENCIES + SCOPE FIELD =====
+
+def test_news_ledger_8_currencies_and_scope(tmp_path, monkeypatch):
+    """Test que les 8 devises majeures sont supportées avec scope rétrocompatible."""
+    monkeypatch.setattr(news, 'BACKUP_ROOT', tmp_path)
+    monkeypatch.setattr(news, 'LEDGER_PATH', tmp_path / 'ledger.json')
+    monkeypatch.setattr(news, 'fetch_economic_calendar', lambda: [
+        {'country': 'EUR', 'title': 'ECB Rate', 'date': '2026-12-01T12:45:00Z', 'impact': 'High'},
+        {'country': 'JPY', 'title': 'BOJ Decision', 'date': '2026-12-01T03:00:00Z', 'impact': 'High'},
+        {'country': 'CAD', 'title': 'BOC Rate', 'date': '2026-12-01T14:00:00Z', 'impact': 'High'},
+        {'country': 'CHF', 'title': 'SNB Rate', 'date': '2026-12-01T08:30:00Z', 'impact': 'High'},
+        {'country': 'AUD', 'title': 'RBA Minutes', 'date': '2026-12-01T00:30:00Z', 'impact': 'High'},
+        {'country': 'NZD', 'title': 'RBNZ Rate', 'date': '2026-12-01T21:00:00Z', 'impact': 'High'},
+        {'country': 'GBP', 'title': 'BoE Rate', 'date': '2026-12-01T12:00:00Z', 'impact': 'High'},
+        {'country': 'USD', 'title': 'FOMC Minutes', 'date': '2026-12-01T18:00:00Z', 'impact': 'High'},
+    ])
+    assert news.sync_ledger() > 0
+    with monkeypatch.context() as patch:
+        writes = []
+        patch.setattr(news, "save_ledger", writes.append)
+        assert news.sync_ledger() == 0
+        assert not writes
+    ledger = json.loads(news.LEDGER_PATH.read_text(encoding="utf-8"))
+    currencies = {e["currency"] for e in ledger}
+    assert currencies == {"GBP", "USD", "EUR", "JPY", "CAD", "CHF", "AUD", "NZD"}
+    # Vérifier scope
+    for e in ledger:
+        if e["currency"] in ("GBP", "USD"):
+            assert e["scope"] == "core_pair"
+        else:
+            assert e["scope"] == "basket_sismograph"
+    # Fenêtres fixes ont scope core_pair
+    fixed = [e for e in ledger if e.get("source") == "fixed_window"]
+    for e in fixed:
+        assert e["scope"] == "core_pair"
+
+
+def test_news_ledger_backfills_scope_offline_and_skips_identical_writes(tmp_path, monkeypatch):
+    monkeypatch.setattr(news, 'BACKUP_ROOT', tmp_path)
+    monkeypatch.setattr(news, 'LEDGER_PATH', tmp_path / 'ledger.json')
+    monkeypatch.setattr(news, 'fetch_economic_calendar', lambda: [])
+    old_ledger = [
+        {"event_utc": "2026-12-01T13:30:00+01:00", "currency": "usd", "title": "NFP", "impact": "High"},
+        {"event_utc": "2026-12-01T16:45:00+01:00", "currency": "JPY", "title": "WMR_FIX",
+         "impact": "High", "source": "fixed_window", "window_end_utc": "2026-12-01T17:05:00+01:00"},
+        {"event_utc": "2026-12-01T03:00:00", "currency": "JPY", "title": "BOJ",
+         "impact": "High", "scope": "core_pair"},
+    ]
+    news.save_ledger(old_ledger)
+    out = news.format_date_block("2026-12-01")
+    assert "12:30 UTC" in out and "NFP [High] [CORE]" in out
+    assert "15:45–16:05 UTC" in out and "WMR_FIX [High] FIXED [CORE]" in out
+    assert "BOJ [High] [BASKET]" in out
+
+    assert news.sync_ledger() == 0
+    assert [event["scope"] for event in news.load_ledger()] == [
+        "core_pair", "core_pair", "basket_sismograph",
+    ]
+    records = []
+    monkeypatch.setattr(news, "save_ledger", records.append)
+    assert news.sync_ledger() == 0
+    assert not records
+
+
+def test_macro_veto_block_uses_utc_day_and_legacy_scopes():
+    events = [
+        {"event_utc": "2026-12-01T23:30:00", "currency": "GBP", "title": "BOE"},
+        {"event_utc": "2026-12-02T00:01:00Z", "currency": "EUR", "title": "ECB"},
+    ]
+    naive = cp.get_macro_veto_block(DAY.replace(tzinfo=None), events)
+    local = datetime(2026, 12, 2, 0, 30, tzinfo=timezone(timedelta(hours=1)))
+    assert cp.get_macro_veto_block(local, events) == naive
+    assert "[SCOPE] CORE:1 | BASKET:0" in naive
+    assert "BOE" in naive and "ECB" not in naive
+
+
+def test_cockpit_pack_macro_veto_core_vs_basket(tmp_path, monkeypatch, source):
+    """Test affichage [SCOPE] CORE vs BASKET dans le cockpit."""
+    monkeypatch.setattr(cp, 'BACKUP_ROOT', tmp_path)
+    monkeypatch.setattr(cp, 'COLD_DB', tmp_path / 'cold.db')
+    monkeypatch.setattr(cp, 'SOURCE_DB', source)
+    monkeypatch.setattr(cp, 'EXPORT_DIR', tmp_path / 'exports')
+    monkeypatch.setattr(cp, 'LEDGER_PATH', tmp_path / 'ledger.json')
+    monkeypatch.setattr(news, 'BACKUP_ROOT', tmp_path)
+    monkeypatch.setattr(news, 'LEDGER_PATH', tmp_path / 'ledger.json')
+
+    # Ledger avec core_pair et basket_sismograph
+    # Core: NFP + WMR_FIX + ROLLOVER (injected) = 3
+    # Basket: BOJ + SNB + BOC = 3
+    ledger_events = [
+        {"event_utc": "2026-12-01T12:30:00Z", "currency": "USD", "title": "NFP", "impact": "High", "source": "faireconomy", "scope": "core_pair"},
+        {"event_utc": "2026-12-01T15:45:00Z", "currency": "USD", "title": "WMR_FIX", "impact": "High", "source": "fixed_window", "window_end_utc": "2026-12-01T16:05:00Z", "scope": "core_pair"},
+        {"event_utc": "2026-12-01T03:00:00Z", "currency": "JPY", "title": "BOJ", "impact": "High", "source": "faireconomy", "scope": "basket_sismograph"},
+        {"event_utc": "2026-12-01T08:30:00Z", "currency": "CHF", "title": "SNB", "impact": "High", "source": "faireconomy", "scope": "basket_sismograph"},
+        {"event_utc": "2026-12-01T14:00:00Z", "currency": "CAD", "title": "BOC", "impact": "High", "source": "faireconomy", "scope": "basket_sismograph"},
+    ]
+    news.save_ledger(ledger_events)
+
+    local = datetime(2026, 12, 2, 0, 30, tzinfo=timezone(timedelta(hours=1)))
+    text, csv_path = cp.build_cockpit(local, export_csv=True, replay=True)
+    assert text.startswith("=== V10 COCKPIT REPLAY 2026-12-01 UTC ===")
+    assert Path(csv_path).name == "extract_2026-12-01_tagged.csv"
+    assert "[SCOPE] CORE:3 | BASKET:3" in text
+    assert "NFP [High] [CORE]" in text
+    assert "WMR_FIX [High] FIXED [CORE]" in text
+    assert "BOJ [High] [BASKET]" in text
+    assert "SNB [High] [BASKET]" in text
+
+
+def test_macro_tag_cache_compatibility_with_scope(monkeypatch, tmp_path):
+    """Test MacroTagCache compatible avec les événements 8 devises + scope."""
+    from core.v10.v10_cortex_observer import MacroTagCache
+    ledger_path = tmp_path / "ledger.json"
+    events = [
+        {"event_utc": "2026-12-01T12:30:00Z", "currency": "USD", "title": "NFP", "impact": "High", "source": "faireconomy", "scope": "core_pair"},
+        {"event_utc": "2026-12-01T03:00:00Z", "currency": "JPY", "title": "BOJ", "impact": "High", "source": "faireconomy", "scope": "basket_sismograph"},
+        {"event_utc": "2026-12-01T15:45:00Z", "currency": "USD", "title": "WMR_FIX", "impact": "High", "source": "fixed_window", "window_end_utc": "2026-12-01T16:05:00Z", "scope": "core_pair"},
+    ]
+    ledger_path.write_text(json.dumps(events), encoding="utf-8")
+    cache = MacroTagCache(str(ledger_path), window_min=15, poll_sec=0)
+    # TIER1 déclenché par NFP (High impact)
+    assert cache.get_macro_tag(int(datetime(2026, 12, 1, 12, 30, tzinfo=timezone.utc).timestamp())) == "TIER1"
+    # JPY High impact aussi TIER1
+    assert cache.get_macro_tag(int(datetime(2026, 12, 1, 3, 0, tzinfo=timezone.utc).timestamp())) == "TIER1"
+    # WMR_FIX déclenché
+    assert cache.get_macro_tag(int(datetime(2026, 12, 1, 15, 50, tzinfo=timezone.utc).timestamp())) == "WMR_FIX"
+    # Hors fenêtre = None
+    assert cache.get_macro_tag(int(datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc).timestamp())) is None

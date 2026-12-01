@@ -14,9 +14,9 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 try:
-    from .v10_news_ledger import atomic_write, paris_time, parse_event_time, format_date_block, inject_fixed_windows
+    from .v10_news_ledger import atomic_write, paris_time, parse_event_time, format_date_block, inject_fixed_windows, resolve_scope
 except ImportError:
-    from v10_news_ledger import atomic_write, paris_time, parse_event_time, format_date_block, inject_fixed_windows
+    from v10_news_ledger import atomic_write, paris_time, parse_event_time, format_date_block, inject_fixed_windows, resolve_scope
 
 BACKUP_ROOT = Path("D:/Backup_V10")
 COLD_DB = BACKUP_ROOT / "v10_closed_cold.db"
@@ -134,7 +134,7 @@ def get_bars(conn: sqlite3.Connection, tf: str, target_date: datetime) -> list[d
     required = {"symbol", "bar_time", "open", "high", "low", "close"} | set(CURRENCIES)
     if not required <= columns:
         return []
-    start = target_date.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    start = utc_day_start(target_date)
     lower = int((start - timedelta(days=LOOKBACK_DAYS[tf])).timestamp())
     end = int((start + timedelta(days=1)).timestamp())
     cutoff = min(end, int(datetime.now(timezone.utc).timestamp()))
@@ -227,7 +227,7 @@ def analyze_tf(bars: list[dict], tf: str, key_levels: dict) -> dict:
 
 def get_key_levels(conn: sqlite3.Connection, target_date: datetime, bars_by_tf=None) -> dict:
     bars_by_tf = bars_by_tf if bars_by_tf is not None else {tf: get_bars(conn, tf, target_date) for tf in TF_ORDER}
-    day_start = int(target_date.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    day_start = int(utc_day_start(target_date).timestamp())
     levels = {}
     for tf in ("w1", "d1"):
         previous = [b for b in bars_by_tf[tf] if b["ts_utc"] < day_start and b["ts_utc"] + TF_SECONDS[tf] <= day_start]
@@ -262,11 +262,34 @@ def macro_tag(ts: int, events: list[dict]) -> str:
     return " | ".join(tags)
 
 
+def utc_day_start(target_date: datetime) -> datetime:
+    if target_date.utcoffset() is None:
+        target_date = target_date.replace(tzinfo=timezone.utc)
+    return target_date.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
 def get_macro_veto_block(target_date: datetime, ledger=None) -> str:
-    return format_date_block(target_date.strftime("%Y-%m-%d"), load_macro_ledger() if ledger is None else ledger)
+    """Affiche le bloc macro et les compteurs CORE/BASKET pour le jour UTC."""
+    ledger = load_macro_ledger() if ledger is None else ledger
+    start = utc_day_start(target_date)
+    end = start + timedelta(days=1)
+    core = basket = 0
+    for event in ledger:
+        if not isinstance(event, dict):
+            continue
+        dt = parse_event_time(event.get("event_utc"))
+        if dt is None or not start <= dt < end:
+            continue
+        if resolve_scope(event) == "core_pair":
+            core += 1
+        else:
+            basket += 1
+    base = format_date_block(f"{start:%Y-%m-%d}", ledger)
+    return f"{base}\n  [SCOPE] CORE:{core} | BASKET:{basket}"
 
 
 def build_cockpit(target_date: datetime, export_csv: bool = False, replay: bool = False) -> tuple[str, str | None]:
+    target_date = utc_day_start(target_date)
     if not cold_backup():
         raise RuntimeError("Cold backup échoué; cockpit existant conservé")
     conn = load_cold_db()
