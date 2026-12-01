@@ -445,6 +445,12 @@ Contrôle R9 inchangé. EA MQ4 `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5e
 
 Le Bridge conserve le PID `49052`. Aucun redémarrage live déclenché. Aucun processus Cortex Live détecté aux contrôles avant et après.
 
+## 2026-12-01 — Veilleur Telegram Zone 1
+
+`AlertRouter` en `observe_only=True` : quota journalier désactivé par défaut (`None`), plafond explicite conservé, fenêtre d'alerte `05:00–22:00 Europe/Paris` avec CET/CEST. Deux lignes Telegram : heures Paris/UTC/MT4, signature, différentiel G-U, mur et verdict PISTE ou VETO. Cooldowns, masques rollover/WMR, distance directionnelle M5/M1 et vetos conservés. Cortex transmet ces réglages au routeur ; aucun processus live redémarré.
+
+Validation : `pytest tests/test_v10_oeil_db.py -q` avec `PYTHONUTF8=1` : **41 passed**. Suite complète : **1703 passed, 3 skipped, 1 failed** ; échec historique déjà documenté `test_cortex_observe_only_preserves_tf_identity` (`KeyError: 'gbp'`). SHA-256 R9 conformes : MQ4 `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c`, EX4 `80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f`, Bridge `f9e72669e3364f7379464cff57ebed6b2a65a73c0acbd3758943782c2f902ddc`. Risk Shield R10 inchangé. Bridge PID `49052` et Cortex PID `30660` inchangés aux contrôles.
+
 ## 2026-12-01 — Intégration Zone 1 et Archive #06
 
 Intégration `1ef0fe65a2716022f58f89dc71b61598d0d745b9` sur la baseline `bc16cb1`. Le registre couvre les huit devises, reclasse les événements historiques et écrit uniquement en cas d’ajout ou de correction de scope. Le cockpit affiche les périmètres CORE/BASKET sur le jour UTC.

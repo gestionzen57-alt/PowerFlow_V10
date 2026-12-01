@@ -304,6 +304,55 @@ def test_alert_cooldown_cap_restart_and_micro_gates(tmp_path):
     assert len(records) == 4 and all(len(record["message"].splitlines()) == 2 for record in records)
 
 
+def test_router_default_unlimited_and_explicit_cap(tmp_path):
+    signature = EYE_SIGNATURES["h4"]
+    base = dict(signature=signature, timeframe="H4", status="OBSERVATION_ONLY",
+                observe_only=True, dist_mur_pips=12, g_u=2)
+    unlimited = AlertRouter(tmp_path / "unlimited.jsonl")
+    capped = AlertRouter(tmp_path / "capped.jsonl", daily_cap=2)
+    for i in range(3):
+        event = base | {"ts_utc": NOON + i * 3600}
+        assert unlimited.route(event)
+        assert bool(capped.route(event)) == (i < 2)
+    assert AlertRouter(tmp_path / "zero.jsonl", daily_cap=0).route(base | {"ts_utc": NOON}) is None
+
+
+@pytest.mark.parametrize("day,utc_hours", [
+    (date(2026, 11, 12), [(3, 59), (4, 0), (20, 59), (21, 0)]),
+    (date(2026, 7, 12), [(2, 59), (3, 0), (19, 59), (20, 0)]),
+])
+def test_router_paris_window_cet_cest(tmp_path, day, utc_hours):
+    router = AlertRouter(tmp_path / "window.jsonl", cooldown_minutes={VETO: 0})
+    for (hour, minute), accepted in zip(utc_hours, (False, True, True, False)):
+        stamp = int(datetime(day.year, day.month, day.day, hour, minute,
+                             tzinfo=timezone.utc).timestamp())
+        event = dict(signature=VETO, timeframe="H1", ts_utc=stamp,
+                     status="OBSERVATION_ONLY", observe_only=True, g_u=1.5)
+        assert bool(router.route(event)) == accepted
+    open_router = AlertRouter(tmp_path / "always.jsonl", active_paris_hours=None)
+    assert open_router.route(event | {"ts_utc": stamp + 60})
+
+
+@pytest.mark.parametrize("day,paris,utc,mt4", [
+    (date(2026, 11, 12), "13:00", "12:00", "14:00"),
+    (date(2026, 7, 12), "14:00", "12:00", "14:00"),
+])
+def test_router_message_three_clocks_and_verdict(tmp_path, day, paris, utc, mt4):
+    stamp = int(datetime(day.year, day.month, day.day, 12, tzinfo=timezone.utc).timestamp())
+    router = AlertRouter(tmp_path / "message.jsonl")
+    base = dict(timeframe="H1", ts_utc=stamp, status="OBSERVATION_ONLY",
+                observe_only=True, g_u=-3.2, dist_mur_pips=12.4,
+                nearest_wall_name="h4_5d_high")
+    entry = router.route(base | {"signature": VETO})
+    assert entry["message"].splitlines() == [
+        f"{paris} Paris ({utc} UTC / {mt4} MT4) · GBPUSD H1 · {VETO}",
+        f"G-U -3.2 · Mur 12.4p (h4_5d_high) · {VETO}",
+    ]
+    assert len(entry["message"].splitlines()) == 2
+    assert "PISTE" in AlertRouter(tmp_path / "piste.jsonl").route(
+        base | {"signature": EYE_SIGNATURES["h1"]})["message"].splitlines()[1]
+
+
 
 def test_s1_h4_bend_keeps_sign_and_tracks_base():
     eye = _eye()
@@ -541,7 +590,7 @@ def test_router_rollover_numeric_and_eurgbp_guard(tmp_path):
         for bad in (True, float("nan"), float("inf")):
             assert router.route(event | {field: bad}) is None
     assert router.route(event | {"ts_utc": DAY+21*3600}) is None
-    assert router.route(event | {"signature": VETO, "timeframe": "H1", "ts_utc": DAY+21*3600})
+    assert router.route(event | {"signature": VETO, "timeframe": "H1", "ts_utc": DAY+21*3600}) is None
     assert router.route(event | {"signature": EYE_SIGNATURES["m5"], "timeframe": "M5",
                                  "veto_cong_h1": False, "veto_contradiction_eurgbp": True}) is None
 

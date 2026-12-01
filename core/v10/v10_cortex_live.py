@@ -587,6 +587,7 @@ class CortexLive:
 
             self.eye = EyeObserver()
             self.alert_router = AlertRouter(Path(config.output_dir) / "oeil_alertes.jsonl",
+                                            daily_cap=None, active_paris_hours=(5, 22),
                                             enable_telegram=config.enable_telegram)
             obs_config = ObserverConfig(
                 zmq_sub_addr=config.zmq_sub_addr,

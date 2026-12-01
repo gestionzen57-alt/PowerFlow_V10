@@ -15,7 +15,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from core.v10.v10_cortex_observer import ARCHIVE_TFS, EURGBP_VETO, EYE_SIGNATURES
-from core.v10.v10_db_lens import time_masks
+from core.v10.v10_db_lens import paris_time, time_masks
 from core.v10.v10_htf_walls import CLEARANCE_PIPS
 
 VETO = "VETO_CONG_H1"
@@ -53,11 +53,18 @@ def _valid_number(value):
 class AlertRouter:
     observe_only = True
 
-    def __init__(self, path, *, cooldown_minutes=None, daily_cap=4, enable_telegram=False):
-        if daily_cap < 0:
+    def __init__(self, path, *, cooldown_minutes=None, daily_cap: int | None = None,
+                 active_paris_hours: tuple[int, int] | None = (5, 22), enable_telegram=False):
+        if daily_cap is not None and (type(daily_cap) is not int or daily_cap < 0):
             raise ValueError("Le plafond journalier doit être positif ou nul")
+        if (active_paris_hours is not None and
+                (not isinstance(active_paris_hours, tuple) or len(active_paris_hours) != 2 or
+                 any(type(hour) is not int for hour in active_paris_hours) or
+                 not 0 <= active_paris_hours[0] < active_paris_hours[1] <= 24)):
+            raise ValueError("Fenêtre horaire Paris invalide")
         self.path = Path(path)
         self.daily_cap = daily_cap
+        self.active_paris_hours = active_paris_hours
         self.cooldowns = {}
         for signature, minutes in (cooldown_minutes or {}).items():
             if signature not in SIGNATURE_TFS or not 0 <= minutes < float("inf"):
@@ -166,6 +173,11 @@ class AlertRouter:
         gap = event.get("g_u")
         if any(value is not None and not _valid_number(value) for value in (wall, directional_wall, gap)):
             return None
+        utc = datetime.fromtimestamp(stamp, timezone.utc)
+        paris = paris_time(utc)
+        if self.active_paris_hours is not None and not (
+                self.active_paris_hours[0] <= paris.hour < self.active_paris_hours[1]):
+            return None
         masks = time_masks(stamp)
         if masks["is_rollover"] and signature not in VETOES:
             return None
@@ -181,12 +193,17 @@ class AlertRouter:
             cooldown = self.cooldowns.get(signature, 20 if tf in MICRO_TFS else 45)
             if last is not None and (stamp <= last or stamp - last < cooldown * 60):
                 return None
-            if signature not in VETOES and self.daily[stamp // 86400] >= self.daily_cap:
+            if (self.daily_cap is not None and signature not in VETOES and
+                    self.daily[stamp // 86400] >= self.daily_cap):
                 return None
-            when = datetime.fromtimestamp(stamp, timezone.utc).strftime("%H:%M UTC")
-            gap_text = f"G−U {gap:+.1f}" if isinstance(gap, (int, float)) else "G−U indisponible"
-            wall_text = f"{wall:.1f} pips du mur" if wall is not None else "mur indisponible"
-            message = f"{when} · GBPUSD {tf} · {signature}\n{gap_text} · {wall_text} · PISTE"
+            mt4_hour = (utc.hour + 2) % 24
+            clocks = (f"{paris:%H:%M} Paris ({utc:%H:%M} UTC / "
+                      f"{mt4_hour:02d}:{utc.minute:02d} MT4)")
+            gap_text = f"G-U {gap:+.1f}" if gap is not None else "G-U indisponible"
+            wall_name = event.get("nearest_wall_name") or "nom inconnu"
+            wall_text = f"Mur {wall:.1f}p ({wall_name})" if wall is not None else "Mur indisponible"
+            verdict = signature if signature in VETOES else "PISTE"
+            message = f"{clocks} · GBPUSD {tf} · {signature}\n{gap_text} · {wall_text} · {verdict}"
             entry = dict(event, message=message, stage=2 if tf in MICRO_TFS else 1)
             self._append(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
             self._remember(signature, tf, stamp)

@@ -215,6 +215,12 @@ Contrôle R9 inchangé. EA MQ4 `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5e
 
 Le Bridge conserve le PID `49052`. Aucun redémarrage live déclenché. Aucun processus Cortex Live détecté aux contrôles avant et après.
 
+## 2026-12-01 — Veilleur Telegram Zone 1
+
+Routeur sans quota par défaut, plafond explicite rétrocompatible, alerte limitée à 05h00–22h00 Paris en CET et CEST. Message UTF-8 sur deux lignes avec horloges Paris/UTC/MT4, G-U, mur nommé et verdict clair. Cortex transmet les paramètres en `observe_only=True` ; les protections et cooldowns restent en place.
+
+Tests ciblés : **41 passed**. Suite complète : **1703 passed, 3 skipped, 1 failed** (`test_cortex_observe_only_preserves_tf_identity`, `KeyError: 'gbp'`, échec historique préexistant). Trois SHA-256 R9 conformes à `STATE.md`, Risk Shield R10 inchangé. Bridge PID `49052`, Cortex PID `30660`, aucun redémarrage déclenché.
+
 ## 2026-12-01 — Intégration Zone 1 et Archive #06
 
 Intégration `1ef0fe65a2716022f58f89dc71b61598d0d745b9` sur la baseline `bc16cb1`. Le registre couvre les huit devises, reclasse les événements historiques et écrit uniquement en cas d’ajout ou de correction de scope. Le cockpit affiche les périmètres CORE/BASKET sur le jour UTC.
