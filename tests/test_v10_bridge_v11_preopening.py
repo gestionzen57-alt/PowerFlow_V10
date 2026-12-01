@@ -390,39 +390,47 @@ def test_process_routes_ticks_and_publishes_objects(bridge_config, monkeypatch):
         bridge.stop()
 
 
-def test_cortex_observe_only_preserves_tf_identity():
-    from collections import defaultdict, deque
-    from types import SimpleNamespace
+def test_cortex_observe_only_preserves_tf_identity(tmp_path):
     from unittest.mock import AsyncMock
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("preopening_cortex", Path(__file__).parents[1] / "core/v10/v10_cortex_live.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    CortexLive, CortexConfig = module.CortexLive, module.CortexConfig
+    from core.v10.v10_cortex_live import CortexLive, CortexConfig
+
     assert CortexConfig().observe_only is True
-    cortex = CortexLive.__new__(CortexLive)
-    cortex.config = SimpleNamespace(observe_only=True)
-    cortex.latest_forces_by_tf = defaultdict(dict)
-    cortex.latest_regime_by_tf = {}
-    cortex.latest_regime_prob_by_tf = {}
-    cortex.force_history_by_tf = defaultdict(lambda: defaultdict(lambda: deque(maxlen=100)))
+    cortex = CortexLive(CortexConfig(
+        observe_only=True,
+        output_dir=str(tmp_path / "observer"),
+        news_ledger_path=str(tmp_path / "ledger.json"),
+        paper_ledger_path=str(tmp_path / "paper.db"),
+        cot_log_path=str(tmp_path / "cot" / "log.jsonl"),
+    ))
     cortex._make_decision = AsyncMock()
+
     async def run():
         for tf, value, regime in [("h1", 80, "TREND"), ("m1", 20, "RANGE")]:
-            payload = {"forces": {"gbp": {"value": value}}, "regime": regime,
-                       "regime_prob": 0.9, "bar_time": 1800000000, "close": 1.3}
+            payload = {
+                "symbol": "GBPUSD",
+                "forces": {ccy: {"value": value} for ccy in cortex.observer.CURRENCIES},
+                "regime": regime, "regime_prob": 0.9,
+                "bar_time": 1800000000, "close": 1.3,
+            }
             await cortex._process_message(f"closed.{tf}", json.dumps(payload).encode())
-    asyncio.run(run())
-    assert cortex.latest_forces_by_tf["h1"]["gbp"].value == 80
-    assert cortex.latest_forces_by_tf["m1"]["gbp"].value == 20
-    assert list(cortex.force_history_by_tf["h1"]["gbp"]) == [80]
-    assert cortex.latest_regime_by_tf == {"h1": "TREND", "m1": "RANGE"}
-    cortex._make_decision.assert_not_awaited()
-    # Direct entry points must also respect observe_only.
-    asyncio.run(CortexLive._make_decision(cortex, "h1", 1800000000))
-    CortexLive._execute_paper_trade(cortex, "test", "GBPUSD", "h1", "BUY",
-                                   0.01, 20, 40, 1800000000, 0.9, {})
+        # Direct entry points must also respect observe_only.
+        await CortexLive._make_decision(cortex, "h1", 1800000000)
+        CortexLive._execute_paper_trade(cortex, "test", "GBPUSD", "h1", "BUY",
+                                       0.01, 20, 40, 1800000000, 0.9, {})
+
+    try:
+        asyncio.run(run())
+        assert cortex.latest_forces_by_tf[("GBPUSD", "h1")]["gbp"].value == 80
+        assert cortex.latest_forces_by_tf[("GBPUSD", "m1")]["gbp"].value == 20
+        assert list(cortex.force_history_by_tf[("GBPUSD", "h1")]["gbp"]) == [80]
+        assert cortex.latest_regime_by_tf == {
+            ("GBPUSD", "h1"): "TREND", ("GBPUSD", "m1"): "RANGE",
+        }
+        cortex._make_decision.assert_not_awaited()
+        assert not (tmp_path / "paper.db").exists()
+        assert not (tmp_path / "cot").exists()
+    finally:
+        cortex.stop()
 
 
 class TestBridgeSocketCleanup:

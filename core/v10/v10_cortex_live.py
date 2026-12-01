@@ -8,10 +8,8 @@ Architecture: Consomme ZMQ 5555, produit décisions + paper trades, loggue CoT +
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
-import math
 import os
 import random
 import time
@@ -26,37 +24,14 @@ import numpy as np
 import zmq
 import zmq.asyncio
 
-# Bayesian optimization
-try:
-    import optuna
-    OPTUNA_AVAILABLE = True
-except ImportError:
-    OPTUNA_AVAILABLE = False
-
-# Vector embeddings for semantic search
-try:
-    from sentence_transformers import SentenceTransformer
-    EMBEDDINGS_AVAILABLE = True
-except ImportError:
-    EMBEDDINGS_AVAILABLE = False
-
-# Ledoit-Wolf covariance shrinkage
-try:
-    from sklearn.covariance import LedoitWolf
-    SKLEARN_AVAILABLE = True
-except ImportError:
-    SKLEARN_AVAILABLE = False
-
-# Imports locaux
-import sys
-sys.path.insert(0, str(Path(__file__).parent))
-from v10_fatman_v21 import (
-    FATMAN_VERSION, FATMAN_PARAMS, CURRENCIES,
-    Bar, CurrencyForce, ForcesSnapshot,
-    REGIMES, GAP_TYPES,
+# Package imports only: importing this module never initializes decision dependencies.
+from core.v10.v10_fatman_v21 import (
+    FATMAN_VERSION, CurrencyForce,
 )
-from v10_risk_shield import create_risk_shield, RiskShield, Position
-from v10_paper_learning import PaperLearningLedger
+from core.v10.v10_cortex_observer import (
+    CortexObserver, ObserverConfig, create_observer,
+    observer_output_dir, observer_ledger_path, finite_number, valid_bar_time,
+)
 
 # ──────────────────────────────────────────────────────────────────────────────
 # CONFIGURATION
@@ -107,7 +82,12 @@ class CortexConfig:
     log_level: str = "INFO"
 
     # Observe only mode (no decisions, no paper trades, no fictitious price)
-    observe_only: bool = True
+    observe_only: bool = field(default_factory=lambda: os.environ.get("V10_CORTEX_OBSERVE_ONLY", "1") != "0")
+    output_dir: str = field(default_factory=observer_output_dir)
+    news_ledger_path: str = field(default_factory=observer_ledger_path)
+    symbols: List[str] = field(default_factory=lambda: ["GBPUSD"])
+    timeframes: List[str] = field(default_factory=lambda: ["m1", "m5", "m15", "m30", "h1", "h4", "d1", "w1"])
+    zmq_rcvhwm: int = 1000
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -163,7 +143,11 @@ class CoTLogger:
         self.log_path = Path(log_path)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.embedding_model = None
-        if EMBEDDINGS_AVAILABLE:
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError:
+            SentenceTransformer = None
+        if SentenceTransformer is not None:
             try:
                 self.embedding_model = SentenceTransformer(embedding_model)
                 logging.info(f"Embedding model loaded: {embedding_model}")
@@ -477,11 +461,13 @@ class RiskParitySizer:
 
     def update_correlation(self):
         """Update Ledoit-Wolf shrunk correlation matrix."""
-        if not SKLEARN_AVAILABLE:
+        try:
+            from sklearn.covariance import LedoitWolf
+        except ImportError:
             return
 
-        # Build returns matrix
-        min_len = min(len(self.returns_history[a]) for a in self.assets if self.returns_history[a])
+        # All assets must have enough returns for aligned columns.
+        min_len = min((len(self.returns_history[a]) for a in self.assets), default=0)
         if min_len < 30:
             return
 
@@ -490,7 +476,7 @@ class RiskParitySizer:
         ])
 
         # Ledoit-Wolf shrinkage
-        lw = LedoitWolf(shrinkage=self.shrinkage)
+        lw = LedoitWolf()
         self.correlation_matrix = lw.fit(returns_matrix).correlation_
 
 
@@ -509,50 +495,77 @@ class CortexLive:
         self.zmq_ctx = zmq.asyncio.Context()
         self.zmq_sub: Optional[zmq.asyncio.Socket] = None
 
-        # Risk Shield
-        self.risk_shield = create_risk_shield(
-            initial_capital=config.initial_capital,
-            config={
-                "max_drawdown_pct": config.max_drawdown_pct,
-                "max_position_pct": config.max_position_pct,
-                "max_leverage": config.max_leverage,
+        self.risk_shield = None
+        self.paper_ledger = None
+        self.strategies = None
+        self.bayesian = None
+        self.sizer = None
+        self.cot_logger = None
+        if not config.observe_only:
+            from core.v10.v10_risk_shield import create_risk_shield
+            from core.v10.v10_paper_learning import PaperLearningLedger
+
+            # Risk Shield
+            self.risk_shield = create_risk_shield(
+                initial_capital=config.initial_capital,
+                config={
+                    "max_drawdown_pct": config.max_drawdown_pct,
+                    "max_position_pct": config.max_position_pct,
+                    "max_leverage": config.max_leverage,
+                }
+            )
+
+            # Paper Learning Ledger
+            self.paper_ledger = PaperLearningLedger(Path(config.paper_ledger_path))
+
+            # Strategies
+            self.strategies = {
+                "ict_ote": ICT_OTEStrategy(),
+                "smc_bos": SMC_BOS_Strategy(),
+                "regime_overlap": RegimeOverlapStrategy(),
             }
-        )
 
-        # Paper Learning Ledger
-        self.paper_ledger = PaperLearningLedger(Path(config.paper_ledger_path))
+            # Bayesian Recalibration
+            self.bayesian = BayesianRecalibrator(
+                prior_alpha=config.thompson_prior_alpha,
+                prior_beta=config.thompson_prior_beta,
+                drift_window=config.drift_window,
+            )
 
-        # Strategies
-        self.strategies = {
-            "ict_ote": ICT_OTEStrategy(),
-            "smc_bos": SMC_BOS_Strategy(),
-            "regime_overlap": RegimeOverlapStrategy(),
-        }
+            # Risk Parity Sizing
+            self.sizer = RiskParitySizer(
+                kelly_fraction=config.kelly_fraction,
+                vol_target=config.vol_target,
+                lookback_days=config.lookback_days,
+                shrinkage=config.correlation_shrinkage,
+            )
 
-        # Bayesian Recalibration
-        self.bayesian = BayesianRecalibrator(
-            prior_alpha=config.thompson_prior_alpha,
-            prior_beta=config.thompson_prior_beta,
-            drift_window=config.drift_window,
-        )
-
-        # Risk Parity Sizing
-        self.sizer = RiskParitySizer(
-            kelly_fraction=config.kelly_fraction,
-            vol_target=config.vol_target,
-            lookback_days=config.lookback_days,
-            shrinkage=config.correlation_shrinkage,
-        )
-
-        # CoT Logger
-        self.cot_logger = CoTLogger(config.cot_log_path, config.embedding_model) if config.cot_enabled else None
+            # CoT Logger
+            self.cot_logger = CoTLogger(config.cot_log_path, config.embedding_model) if config.cot_enabled else None
 
         # State - per-TF forces to respect TF identity
-        self.latest_forces_by_tf: Dict[str, Dict[str, CurrencyForce]] = defaultdict(dict)
+        self.latest_forces_by_tf: Dict[Tuple[str, str], Dict[str, CurrencyForce]] = defaultdict(dict)
         self.latest_regime_by_tf = {}
         self.latest_regime_prob_by_tf = {}
         self.force_history_by_tf = defaultdict(lambda: defaultdict(lambda: deque(maxlen=100)))
         self.pending_decisions: Dict[str, asyncio.Task] = {}
+        self._last_bar_time = {}
+        self._observer_task = None
+
+        # Observer (Zone 1, Vase 4) - Pure cognitive observer
+        self.observer: Optional[CortexObserver] = None
+        if config.observe_only:
+            obs_config = ObserverConfig(
+                zmq_sub_addr=config.zmq_sub_addr,
+                topics=config.topics,
+                symbols=config.symbols,
+                timeframes=config.timeframes,
+                output_dir=config.output_dir,
+                news_ledger_path=config.news_ledger_path,
+                observe_only=True,
+            )
+            self.observer = create_observer(obs_config)
+            logging.info("Cortex Observer initialized (observe_only mode)")
 
         # Stats
         self.stats = {
@@ -567,13 +580,15 @@ class CortexLive:
         self.running = True
 
         self.zmq_sub = self.zmq_ctx.socket(zmq.SUB)
+        self.zmq_sub.setsockopt(zmq.RCVHWM, max(1, min(self.config.zmq_rcvhwm, 100000)))
+        self.zmq_sub.setsockopt(zmq.LINGER, 0)
         self.zmq_sub.connect(self.config.zmq_sub_addr)
         for topic in self.config.topics:
             self.zmq_sub.setsockopt_string(zmq.SUBSCRIBE, topic)
         self.zmq_sub.setsockopt(zmq.RCVTIMEO, 1000)
 
         logging.info(f"Cortex Live started, subscribing to {self.config.zmq_sub_addr}")
-        logging.info(f"Strategies: {list(self.strategies.keys())}")
+        logging.info(f"Strategies: {list(self.strategies or {})}")
         logging.info(f"Risk: DD {self.config.max_drawdown_pct}%, Pos {self.config.max_position_pct}%, Lev {self.config.max_leverage}x")
         logging.info(f"Observe-only mode: {self.config.observe_only}")
 
@@ -583,6 +598,10 @@ class CortexLive:
                 await self._process_message(topic.decode(), msg)
             except zmq.Again:
                 continue
+            except zmq.ZMQError:
+                if not self.running:
+                    break
+                raise
             except Exception as e:
                 logging.error(f"ZMQ error: {e}")
                 await asyncio.sleep(1)
@@ -590,7 +609,33 @@ class CortexLive:
     async def _process_message(self, topic: str, msg: bytes):
         try:
             data = json.loads(msg.decode())
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeError):
+            return
+        if not isinstance(data, dict):
+            return
+        if self.config.observe_only:
+            # One sequential worker keeps disk I/O off the asyncio event loop.
+            self._observer_task = asyncio.create_task(asyncio.to_thread(self.observer.process_message, topic, data))
+            try:
+                await asyncio.shield(self._observer_task)
+            finally:
+                if self._observer_task.done():
+                    self._observer_task = None
+            if topic.startswith("closed."):
+                symbol = data.get("symbol", "GBPUSD")
+                tf = topic.split(".")[1].lower()
+                if isinstance(symbol, str):
+                    key = (symbol.upper(), tf)
+                    stamp = self.observer.last_bar_time.get(key)
+                    if stamp is not None and stamp > self._last_bar_time.get(key, 0):
+                        self._last_bar_time[key] = stamp
+                        hist = self.observer.force_history[key[0]][tf]
+                        for ccy, values in hist.items():
+                            force = CurrencyForce(ccy, values[-1], 0, 0, 0, 0, 0, False, 0)
+                            self.latest_forces_by_tf[key][ccy] = force
+                            self.force_history_by_tf[key][ccy].append(force.value)
+                        self.latest_regime_by_tf[key] = data.get("regime", "UNKNOWN")
+                        self.latest_regime_prob_by_tf[key] = data.get("regime_prob", 0.25)
             return
 
         if topic.startswith("forming.") or topic.startswith("closed."):
@@ -601,6 +646,21 @@ class CortexLive:
             bar_time = data.get("bar_time", 0)
             symbol = data.get("symbol", "GBPUSD")
             close = data.get("close", 0.0)
+            if not isinstance(symbol, str):
+                return
+            symbol, tf = symbol.upper(), tf.lower()
+            key = (symbol, tf)
+            if symbol not in {s.upper() for s in self.config.symbols} or tf not in {t.lower() for t in self.config.timeframes}:
+                return
+            if not topic.startswith("closed.") or not valid_bar_time(bar_time):
+                return
+            if bar_time <= self._last_bar_time.get(key, 0):
+                return
+            if not isinstance(forces, dict):
+                return
+            if any(not finite_number(f.get("value") if isinstance(f, dict) else f) for f in forces.values()):
+                return
+            self._last_bar_time[key] = bar_time
 
             # Update state - per TF to respect TF identity (don't overwrite H1/H4 with M1)
             for ccy, f_data in forces.items():
@@ -627,11 +687,11 @@ class CortexLive:
                 else:
                     force = CurrencyForce(ccy, f_data, 0, 0, 0, 0, 0, False, 0)
 
-                self.latest_forces_by_tf[tf][ccy] = force
-                self.force_history_by_tf[tf][ccy].append(force.value)
+                self.latest_forces_by_tf[key][ccy] = force
+                self.force_history_by_tf[key][ccy].append(force.value)
 
-            self.latest_regime_by_tf[tf] = regime
-            self.latest_regime_prob_by_tf[tf] = regime_prob
+            self.latest_regime_by_tf[key] = regime
+            self.latest_regime_prob_by_tf[key] = regime_prob
 
             # Log received closed bar explicitly
             if topic.startswith("closed."):
@@ -639,7 +699,7 @@ class CortexLive:
 
             # Make decision on closed bars (not forming) - but only if not observe_only
             if topic.startswith("closed.") and self._should_decide(tf) and not self.config.observe_only:
-                await self._make_decision(tf, bar_time)
+                await self._make_decision(tf, bar_time, symbol)
 
         elif topic == "ticks.m1":
             # Tick data for scalping (future use)
@@ -650,16 +710,16 @@ class CortexLive:
         # Only decide on M15, M30, H1, H4 for swing; M1/M5 for scalping
         return tf in ["m15", "m30", "h1", "h4"]
 
-    async def _make_decision(self, tf: str, bar_time: int):
+    async def _make_decision(self, tf: str, bar_time: int, pair: str = "GBPUSD"):
         """Core decision logic with CoT logging."""
         if self.config.observe_only:
             return
-        latest_forces = self.latest_forces_by_tf[tf]
-        latest_regime = self.latest_regime_by_tf.get(tf, "UNKNOWN")
-        latest_regime_prob = self.latest_regime_prob_by_tf.get(tf, 0.25)
-        force_history = self.force_history_by_tf[tf]
+        key = (pair, tf)
+        latest_forces = self.latest_forces_by_tf[key]
+        latest_regime = self.latest_regime_by_tf.get((pair, tf), "UNKNOWN")
+        latest_regime_prob = self.latest_regime_prob_by_tf.get((pair, tf), 0.25)
+        force_history = self.force_history_by_tf[key]
         trade_id = f"{tf}_{bar_time}_{uuid.uuid4().hex[:8]}"
-        pair = "GBPUSD"
 
         # Check risk shield
         risk_status = self.risk_shield.get_status()
@@ -795,12 +855,12 @@ class CortexLive:
         entry_price = 1.3000  # Placeholder
 
         context = {
-            "regime": self.latest_regime_by_tf.get(tf, "UNKNOWN"),
-            "regime_prob": self.latest_regime_prob_by_tf.get(tf, 0.25),
+            "regime": self.latest_regime_by_tf.get((pair, tf), "UNKNOWN"),
+            "regime_prob": self.latest_regime_prob_by_tf.get((pair, tf), 0.25),
             "strategy_signals": {s.name: s.metadata for s in strategy_signals.values()},
             "confidence": confidence,
             "bayesian_factors": {s.name: self.bayesian.get_recalibration_factor(pair, tf, s.name)
-                                for s in strategy_signals},
+                                for s in strategy_signals.values()},
         }
 
         params = {
@@ -828,9 +888,14 @@ class CortexLive:
         self.stats["paper_trades"] += 1
 
         # Schedule outcome resolution (simplified - would use actual price feed)
-        asyncio.create_task(self._resolve_paper_trade(trade_id, pair, tf, action,
-                                                     entry_price, sl_pips, tp_pips,
-                                                     horizon_bars * 3600))
+        task = asyncio.create_task(self._resolve_paper_trade(
+            trade_id, pair, tf, action, entry_price, sl_pips, tp_pips, horizon_bars * 3600))
+        self.pending_decisions[trade_id] = task
+        def completed(done):
+            self.pending_decisions.pop(trade_id, None)
+            if not done.cancelled() and done.exception():
+                logging.error("Paper task failed", exc_info=done.exception())
+        task.add_done_callback(completed)
 
     async def _resolve_paper_trade(self, trade_id: str, pair: str, tf: str, action: str,
                                   entry_price: float, sl_pips: float, tp_pips: float,
@@ -859,21 +924,31 @@ class CortexLive:
 
     def get_stats(self) -> dict:
         uptime = time.time() - self.stats["start_time"]
-        return {
+        result = {
             **self.stats,
             "uptime_sec": uptime,
-            "risk_status": asdict(self.risk_shield.get_status()),
+            "risk_status": asdict(self.risk_shield.get_status()) if self.risk_shield else None,
             "bayesian_posteriors": {
                 k: {"alpha": v["alpha"], "beta": v["beta"], "wr": v["wins"]/max(1,v["wins"]+v["losses"])}
-                for k, v in self.bayesian.posteriors.items()
+                for k, v in (self.bayesian.posteriors.items() if self.bayesian else [])
             },
         }
+        if self.observer:
+            result["observer"] = self.observer.get_stats()
+        return result
 
     def stop(self):
         self.running = False
-        if self.zmq_sub:
-            self.zmq_sub.close()
-        self.zmq_ctx.term()
+        for task in list(self.pending_decisions.values()):
+            task.cancel()
+        self.pending_decisions.clear()
+        if self.zmq_sub is not None:
+            self.zmq_sub.close(linger=0)
+            self.zmq_sub = None
+        if not self.zmq_ctx.closed:
+            self.zmq_ctx.term()
+        if self.observer:
+            self.observer.stop()
         logging.info("Cortex Live stopped")
 
 
@@ -895,7 +970,8 @@ async def main():
     config = CortexConfig()
 
     # Ensure log directory exists
-    Path(config.cot_log_path).parent.mkdir(parents=True, exist_ok=True)
+    if not config.observe_only:
+        Path(config.cot_log_path).parent.mkdir(parents=True, exist_ok=True)
 
     cortex = CortexLive(config)
 
@@ -906,6 +982,13 @@ async def main():
     except Exception as e:
         logging.error(f"Cortex fatal error: {e}")
         return 1
+    finally:
+        pending = list(cortex.pending_decisions.values())
+        cortex.stop()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if cortex._observer_task is not None:
+            await cortex._observer_task
 
     return 0
 

@@ -398,3 +398,20 @@ R9 SHA-256 avant/après identiques : MQ4 `dbe20a25f7b6f4b29a64ca47501870aef2d812
 - Borner TF/devises/symboles, deques, file JSONL et HWM ZMQ ; dédupliquer/throttler forming, rotation/rétention disque, compteurs de pertes, fermeture en finally. Tester replay synthétique, isolation TF/symbole et endurance mémoire, sans DB live ni réseau.
 
 Prochaine action : implémenter et tester ce capteur dans un lot séparé explicitement autorisé ; poursuivre les confrontations Double Aveugle, sans promotion en règle binaire.
+
+
+## 2026-12-01 — Vase 4 : Cortex observateur durci
+
+Les 15 points d'audit sont traités dans Cortex Live, l'observateur et ses tests. Mode observe_only=True : aucun ledger paper, RiskShield, stratégie, recalibrage, sizing ou embedding initialisé ; aucun répertoire CoT créé ni appel au bloc décisionnel. Dépendances décisionnelles chargées à l'usage, imports package sans mutation de sys.path.
+
+Historiques bornés et listes blanches par (symbol.upper(), tf.lower()), une seule mise à jour par barre clôturée, rejet des doublons/retours temporels ; forming ne pollue aucun historique. Forces et métriques non finies/non numériques rejetées atomiquement avec compteur d'erreurs. SUM8 conservé sans arrondi, drapeau hors [350,450] uniquement H4/H1/M30/M15, aucun filtrage SUM8 M5/M1. Les percentiles plats ne génèrent plus de faux extrêmes par égalité.
+
+JSONL : création paresseuse, rotation combinée jour UTC/taille et reprise du dernier segment, verrou unique rotation/écriture, comptage UTF-8 et LF, trois tentatives PermissionError, retrait du fsync par ligne. Écriture observateur séquentielle hors boucle asyncio, sans file non bornée ; ZMQ RCVHWM=1000, linger=0, suivi/annulation des tâches paper et fermeture en finally.
+
+Macro : cache dernier état valide conservé en panne, signature (mtime_ns, taille), formats liste/events, ISO naïf interprété UTC, fenêtre explicite respectée, priorité TIER1 > WMR_FIX > ROLLOVER. En l'absence de fenêtres datées valides : WMR 15:45–16:05 Europe/London et rollover 16:00–18:00 America/New_York, DST via zoneinfo. Les fenêtres explicites du ledger restent prioritaires.
+
+Configuration : CortexConfig.output_dir / news_ledger_path, variables V10_CORTEX_OUTPUT_DIR / V10_NEWS_LEDGER_PATH, replis locaux exports/cortex_observer/ et exports/v10_news_ledger.json. V10_CORTEX_OBSERVE_ONLY=1 par défaut. Lancement package : python -m core.v10.v10_cortex_live. Aucun redémarrage du processus live effectué.
+
+Validation avec PYTHONUTF8=1 : observateur + cockpit 106 passed ; suite élargie (ajout cortex, cortex_enrich, cpu_optimizations, bridge_v11_preopening) 136 passed (13.42 s). Endurance 5 000 barres, rotation multisegment, isolation constructeur complet, LKG/DST, NaN/Inf, concurrence/retry Windows et fermeture testés. Aucun accès aux DB live de ce lot. Adaptation du seul test historique Cortex dans tests/test_v10_bridge_v11_preopening.py expressément autorisée par l'utilisateur.
+
+R9 SHA-256 avant/après identiques : MQ4 dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c ; EX4 80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f ; Bridge f9e72669e3364f7379464cff57ebed6b2a65a73c0acbd3758943782c2f902ddc.
