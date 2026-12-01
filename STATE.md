@@ -433,3 +433,13 @@ Validation sous Windows avec `PYTHONUTF8=1`. Suite ciblée `146 passed`. Suite �
 Contrôle R9 inchangé. EA MQ4 `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c`, EA EX4 `80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f` et Bridge `f9e72669e3364f7379464cff57ebed6b2a65a73c0acbd3758943782c2f902ddc`.
 
 Le Bridge conserve le PID `49052`. Aucun redémarrage live déclenché. Aucun processus Cortex Live détecté aux contrôles avant et après.
+
+## 2026-12-01 — Intégration Zone 1 et Archive #06
+
+Intégration `1ef0fe65a2716022f58f89dc71b61598d0d745b9` sur la baseline `bc16cb1`. Le registre couvre les huit devises, reclasse les événements historiques et écrit uniquement en cas d’ajout ou de correction de scope. Le cockpit affiche les périmètres CORE/BASKET sur le jour UTC.
+
+Le digest lit le JSONL daté de l’Observateur, trie les segments, conserve la dernière occurrence par TF et heure de barre, et compte les erreurs de lecture. Les heures des événements sont en UTC. La frontière EPPS limite M5/M1 au volume, au spread, à la plage des clôtures et au macro tag. Le JSONL actuel de l’Observateur ne comporte pas de spread, affiché `N/D` en son absence.
+
+Validation Windows avec `PYTHONUTF8=1`. Suite ciblée **169 tests passés** (cockpit, digest, Observer). Suite élargie **279 tests passés** (11 modules, dont Bridge préouverture, contrôles de santé, lecteur Fatman et spread). La recette PowerShell 5.1 avec commandes simulées couvre stderr, la continuation après échec du registre, le retour du code d’échec cockpit et l’entrée standard UTF-8.
+
+Archive #06 au statut **PISTES**, hors compteur Double Aveugle maintenu à **1/10**. Bridge PID `49052`, démarré le 30 novembre 2026 à 18:02:57 (Paris), vérifié avant et après. Les trois SHA-256 R9 concordent avec la référence du bloc précédent.
