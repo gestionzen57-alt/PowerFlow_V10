@@ -52,6 +52,17 @@ def _eye():
     return EyeObserver(walls)
 
 
+def test_h1_veto_expires_after_five_bars_and_refreshes():
+    eye = _eye()
+    eye.feed("h1", _bar("h1", NOON, gbp=50, usd=48))
+    assert eye.h1_veto is True
+    eye.feed("h1", _bar("h1", NOON + 3600, gbp=50, usd=48))
+    eye.feed("m1", _bar("m1", NOON + 5 * 3600, gbp=60, usd=45))
+    assert eye.h1_veto is True
+    eye.feed("m1", _bar("m1", NOON + 6 * 3600, gbp=60, usd=45))
+    assert eye.h1_veto is None
+
+
 def _event(events, signature):
     return next(event for event in events if event["signature"] == signature)
 

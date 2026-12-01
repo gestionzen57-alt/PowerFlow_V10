@@ -574,6 +574,7 @@ class CortexLive:
         self.latest_forces_by_tf: Dict[Tuple[str, str], Dict[str, CurrencyForce]] = defaultdict(dict)
         self.latest_regime_by_tf = {}
         self.latest_regime_prob_by_tf = {}
+        # force_history_by_tf for inspection in both modes
         self.force_history_by_tf = defaultdict(lambda: defaultdict(lambda: deque(maxlen=100)))
         self.pending_decisions: Dict[str, asyncio.Task] = {}
         self._last_bar_time = {}
@@ -626,6 +627,7 @@ class CortexLive:
                     return loaded
                 end = int(time.time())
                 with closing(open_readonly(snapshot)) as conn:
+                    ordered = []
                     for tf in HISTORY_DAYS:
                         if tf not in self.observer.timeframes:
                             continue
@@ -633,7 +635,9 @@ class CortexLive:
                         for bar in load_bars(conn, tf, start, end):
                             if self.observer._stop_event.is_set():
                                 return loaded
-                            self.eye.feed(tf, bar, evaluate=False)
+                            ordered.append((bar["bar_end_ts"], -TF_SECONDS[tf], tf, bar))
+                    for _, _, tf, bar in sorted(ordered):
+                        self.eye.feed(tf, bar, evaluate=False)
                 return loaded
         except (OSError, sqlite3.Error):
             logging.warning("Copie froide du Cortex indisponible")
@@ -641,8 +645,14 @@ class CortexLive:
 
     def _observe_message(self, topic, data):
         from core.v10.v10_db_lens import make_bar
+        from core.v10.v10_cortex_observer import finite_number
+        from collections import namedtuple
 
-        self.observer.process_message(topic, data)
+        # Lightweight CurrencyForce for observe_only mode (no v10_fatman_v21 import)
+        _CurrencyForce = namedtuple("_CurrencyForce",
+            "currency value velocity raw_force ema_fast ema_slow atr warmup_ok warmup_pct "
+            "gap_flag gap_type event_tag regime regime_prob context_score signal_id signal_conf")
+
         if isinstance(topic, bytes):
             try:
                 topic = topic.decode()
@@ -652,7 +662,80 @@ class CortexLive:
         tf = tf.lower()
         if (prefix != "closed" or tf not in TF_SECONDS or tf not in self.observer.timeframes or
                 "GBPUSD" not in self.observer.symbols or str(data.get("symbol", "")).upper() != "GBPUSD"):
+            self.observer.process_message(topic, data)
             return
+        key = ("GBPUSD", tf)
+        previous = self.observer.last_bar_time.get(key, 0)
+        self.observer.process_message(topic, data)
+        if self.observer.last_bar_time.get(key, 0) <= previous:
+            return
+
+        # Update latest_forces_by_tf and latest_regime_by_tf for inspection in observe_only mode
+        forces = data.get("forces", {})
+        symbol = data.get("symbol", "GBPUSD").upper()
+        regime = data.get("regime", "UNKNOWN")
+        regime_prob = data.get("regime_prob", 0.25) if "regime_prob" in data else 0.25
+        key = (symbol, tf)
+        if isinstance(forces, dict):
+            for ccy, f_data in forces.items():
+                if isinstance(f_data, dict):
+                    value = f_data.get("value", 50)
+                    velocity = f_data.get("velocity", 0)
+                    raw_force = f_data.get("raw_force", 0)
+                    ema_fast = f_data.get("ema_fast", 0)
+                    ema_slow = f_data.get("ema_slow", 0)
+                    atr = f_data.get("atr", 0)
+                    warmup_ok = f_data.get("warmup_ok", False)
+                    warmup_pct = f_data.get("warmup_pct", 0)
+                    gap_flag = f_data.get("gap_flag", False)
+                    gap_type = f_data.get("gap_type", "none")
+                    event_tag = f_data.get("event_tag", "")
+                    force_regime = f_data.get("regime", regime)
+                    force_regime_prob = f_data.get("regime_prob", regime_prob)
+                    context_score = f_data.get("context_score", 50)
+                    signal_id = f_data.get("signal_id", 0)
+                    signal_conf = f_data.get("signal_conf", 0)
+                else:
+                    value = f_data
+                    velocity = raw_force = ema_fast = ema_slow = atr = 0
+                    warmup_ok = False
+                    warmup_pct = 0
+                    gap_flag = False
+                    gap_type = "none"
+                    event_tag = ""
+                    force_regime = regime
+                    force_regime_prob = regime_prob
+                    context_score = 50
+                    signal_id = 0
+                    signal_conf = 0
+
+                if finite_number(value):
+                    force = _CurrencyForce(
+                        currency=ccy,
+                        value=value,
+                        velocity=velocity,
+                        raw_force=raw_force,
+                        ema_fast=ema_fast,
+                        ema_slow=ema_slow,
+                        atr=atr,
+                        warmup_ok=warmup_ok,
+                        warmup_pct=warmup_pct,
+                        gap_flag=gap_flag,
+                        gap_type=gap_type,
+                        event_tag=event_tag,
+                        regime=force_regime,
+                        regime_prob=force_regime_prob,
+                        context_score=context_score,
+                        signal_id=signal_id,
+                        signal_conf=signal_conf,
+                    )
+                    self.latest_forces_by_tf[key][ccy] = force
+                    self.force_history_by_tf[key][ccy].append(value)
+
+            # Update regime tracking (use message-level regime)
+            self.latest_regime_by_tf[key] = regime
+            self.latest_regime_prob_by_tf[key] = regime_prob
+
         bar = make_bar(data, tf, live=True)
         if bar is None:
             return
@@ -702,7 +785,29 @@ class CortexLive:
                             logging.warning("Cortex ZMQ: %s frames reçues, 2 attendues", len(frames))
                             next_frame_warning = now + 60
                         continue
-                    await self._process_message(*frames)
+                    if self.config.observe_only:
+                        batch = [frames]
+                        while True:
+                            try:
+                                batch.append(await self.zmq_sub.recv_multipart(flags=zmq.NOBLOCK))
+                            except zmq.Again:
+                                break
+                        def closed_order(item):
+                            if len(item) != 2:
+                                return (float("inf"), 0)
+                            try:
+                                topic = item[0].decode() if isinstance(item[0], bytes) else item[0]
+                                data = json.loads(item[1].decode())
+                                tf = topic.partition(".")[2].lower()
+                                return (int(data.get("bar_time", 0)) + TF_SECONDS.get(tf, 0),
+                                        -TF_SECONDS.get(tf, 0))
+                            except (ValueError, TypeError, AttributeError, UnicodeError):
+                                return (float("inf"), 0)
+                        for item in sorted(batch, key=closed_order):
+                            if len(item) == 2:
+                                await self._process_message(*item)
+                    else:
+                        await self._process_message(*frames)
                 except zmq.Again:
                     continue
                 except zmq.ZMQError:

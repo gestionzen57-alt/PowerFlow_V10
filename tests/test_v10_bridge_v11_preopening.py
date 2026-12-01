@@ -410,7 +410,7 @@ def test_cortex_observe_only_preserves_tf_identity(tmp_path):
                 "symbol": "GBPUSD",
                 "forces": {ccy: {"value": value} for ccy in cortex.observer.CURRENCIES},
                 "regime": regime, "regime_prob": 0.9,
-                "bar_time": 1800000000, "close": 1.3,
+                "bar_time": 1700000000, "close": 1.3,
             }
             await cortex._process_message(f"closed.{tf}", json.dumps(payload).encode())
         # Direct entry points must also respect observe_only.

@@ -219,15 +219,27 @@ def _closed_projection(conn, tf, *, timestamps_only=False):
     return f'SELECT {fields} FROM "{table}" WHERE symbol=?{closed}'
 
 
-def load_bars(conn, tf, start, end):
-    """Inclusive bounds on open and close, respectively, in UTC."""
+def load_bars(conn, tf, start, end, *, return_conflicts=False):
+    """Inclusive bounds on open and close, respectively, in UTC.
+
+    Args:
+        conn: SQLite connection (read-only)
+        tf: Timeframe string (m1, m5, m15, m30, h1, h4, d1, w1)
+        start: Start timestamp (inclusive, bar open time)
+        end: End timestamp (inclusive, bar close time)
+        return_conflicts: If True, returns (bars, conflicts). If False (default), returns bars only for backward compatibility.
+
+    Returns:
+        bars: List of bar dicts, or (bars, conflicts) if return_conflicts=True
+    """
     if tf not in TF_SECONDS:
         raise ValueError(f"TF inconnu {tf}")
     query = _closed_projection(conn, tf)
     if query is None:
-        return []
+        return ([], []) if return_conflicts else []
     rows = conn.execute(query + " AND bar_time BETWEEN ? AND ?", (SYMBOL, start, end + 10800))
     best = {}
+    conflicts = []
     for record in rows:
         row = dict(record)
         bar = make_bar(row, tf)
@@ -236,9 +248,49 @@ def load_bars(conn, tf, start, end):
         created = epoch(row.get("created_at", row.get("created_ts")))
         priority = (bar["is_gmt2"], -created if created is not None else float("inf"))
         stamp = bar["ts_utc"]
-        if stamp not in best or priority < best[stamp][0]:
-            best[stamp] = (priority, bar)
-    return [best[stamp][1] for stamp in sorted(best)]
+        if stamp not in best:
+            best[stamp] = (priority, bar, [row])  # keep original row for provenance
+        else:
+            # Conflict detected - track provenance
+            existing_priority, existing_bar, existing_rows = best[stamp]
+            if priority < existing_priority:
+                # New row wins, old becomes rejected
+                rejected = [{
+                    "bar_time": r.get("bar_time"),
+                    "bar_time_utc": r.get("bar_time_utc"),
+                    "created_at": r.get("created_at", r.get("created_ts")),
+                    "fatman_version": r.get("fatman_version"),
+                    "shifted": existing_bar["is_gmt2"],
+                    "provenance": "rejected_in_favor_of_earlier_created"
+                } for r in existing_rows]
+                best[stamp] = (priority, bar, [row])
+                conflicts.append({
+                    "stamp": stamp,
+                    "chosen": bar,
+                    "rejected": rejected,
+                    "conflict_type": "utc_normalization_priority"
+                })
+            else:
+                # Existing wins, new becomes rejected
+                rejected = [{
+                    "bar_time": row.get("bar_time"),
+                    "bar_time_utc": row.get("bar_time_utc"),
+                    "created_at": row.get("created_at", row.get("created_ts")),
+                    "fatman_version": row.get("fatman_version"),
+                    "shifted": bar["is_gmt2"],
+                    "provenance": "rejected_in_favor_of_earlier_created"
+                }]
+                existing_rows.append(row)
+                conflicts.append({
+                    "stamp": stamp,
+                    "chosen": existing_bar,
+                    "rejected": rejected,
+                    "conflict_type": "utc_normalization_priority"
+                })
+    bars = [best[stamp][1] for stamp in sorted(best)]
+    if return_conflicts:
+        return bars, conflicts
+    return bars
 
 
 def latest_close(conn, now):

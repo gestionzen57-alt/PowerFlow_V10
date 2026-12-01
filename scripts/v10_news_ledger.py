@@ -187,9 +187,12 @@ def sync_ledger() -> int:
             backfilled += 1
 
     if not raw_events:
+        import logging
+        logging.warning("[NewsLedger] ÉCHEC RÉSEAU — Aucun flux économique récupéré. Ledger existant préservé (pas d'écrasement). Scopes mis à jour : %d", backfilled)
         if backfilled:
             save_ledger(existing)
-        print(f"[NewsLedger] Aucun flux récupéré. Scopes mis à jour : {backfilled}")
+        else:
+            print(f"[NewsLedger] Aucun flux récupéré. Ledger inchangé ({len(existing)} événements).")
         return 0
 
     existing_keys = {(e["event_utc"], e["currency"], e["title"]) for e in existing}

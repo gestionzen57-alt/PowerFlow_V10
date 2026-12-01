@@ -13,6 +13,12 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from core.v10.v10_db_lens import cold_snapshot
 
 # Configuration
 BRIDGE_HOST = "127.0.0.1"
@@ -79,14 +85,27 @@ def check_zmq(require_live: bool = False) -> tuple[bool, str]:
 
 
 def check_db(db_path: str, db_name: str) -> tuple[bool, str]:
-    """Check database exists, size, tables, freshness."""
+    """Inspect a temporary consistent copy, never the active SQLite file."""
+    if not os.path.exists(db_path):
+        return False, f"❌ {db_name}: NOT FOUND at {db_path}"
+    try:
+        with cold_snapshot(db_path) as snapshot:
+            return _check_db_snapshot(str(snapshot), db_name)
+    except Exception as exc:
+        return False, f"❌ {db_name}: ERROR - {exc}"
+
+
+def _check_db_snapshot(db_path: str, db_name: str) -> tuple[bool, str]:
+    """Check database exists, size, tables, freshness. Read-only mode with PRAGMA query_only=ON."""
     try:
         if not os.path.exists(db_path):
             return False, f"❌ {db_name}: NOT FOUND at {db_path}"
 
         size_mb = os.path.getsize(db_path) / (1024 * 1024)
 
-        conn = sqlite3.connect(db_path, timeout=5)
+        # Read-only URI + PRAGMA query_only=ON (Windows compatible)
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        conn.execute("PRAGMA query_only = ON")
         conn.row_factory = sqlite3.Row
 
         # Get tables
@@ -98,6 +117,7 @@ def check_db(db_path: str, db_name: str) -> tuple[bool, str]:
         results = [f"✅ {db_name}: {size_mb:.1f} MB | {len(tables)} tables"]
 
         # Special handling for ticks DB
+        degraded = False
         if "ticks" in db_name:
             # Check ticks_m1_template table
             if "ticks_m1_template" in table_names:
@@ -111,11 +131,14 @@ def check_db(db_path: str, db_name: str) -> tuple[bool, str]:
                         status = "🟢"
                     elif lag_min < 60:
                         status = "🟡"
+                        degraded = True
                     else:
                         status = "🔴"
+                        degraded = True
                     results.append(f"    {status} ticks_m1_template: {count} ticks | last: {last_dt} (lag: {lag_min:.0f} min)")
                 else:
                     results.append(f"    ⚪ ticks_m1_template: {count} ticks | no data")
+                    degraded = True
             else:
                 results.append(f"    ❌ ticks_m1_template: TABLE NOT FOUND")
                 conn.close()
@@ -141,17 +164,22 @@ def check_db(db_path: str, db_name: str) -> tuple[bool, str]:
                             status = "🟢"
                         elif lag_min < 60:
                             status = "🟡"
+                            degraded = True
                         else:
                             status = "🔴"
+                            degraded = True
                         results.append(f"    {status} {tf}: {count} bars | last: {last_dt} (lag: {lag_min:.0f} min)")
                     else:
                         results.append(f"    ⚪ {tf}: {count} bars | no data")
+                        degraded = True
                 except sqlite3.OperationalError:
                     results.append(f"    ⚪ {tf}: table not found")
                     conn.close()
                     return False, "\n".join(results)
 
         conn.close()
+        if degraded:
+            return False, "\n".join(results)
         return True, "\n".join(results)
 
     except Exception as e:
@@ -200,6 +228,7 @@ def main():
     # 1. Bridge TCP Port
     print("\n🔌 CONNECTIVITY")
     ok, msg = check_port(BRIDGE_HOST, BRIDGE_PORT, "Bridge TCP")
+    bridge_ok = ok
     print(msg)
     all_ok &= ok
 
@@ -210,6 +239,7 @@ def main():
 
     # 3. Databases
     print("\n💾 DATABASES")
+    db_ok = True
     for db_path, db_name in [
         (DB_FORMING, "v10_forming.db (hot)"),
         (DB_CLOSED, "v10_closed.db (cold)"),
@@ -218,6 +248,9 @@ def main():
         ok, msg = check_db(db_path, db_name)
         print(msg)
         all_ok &= ok
+        db_ok &= ok
+    if bridge_ok and not db_ok:
+        print("❌ Décalage disque/processus : bridge actif, données SQLite absentes ou périmées")
 
     # 4. EA Files
     print("\n📄 EA FILES")

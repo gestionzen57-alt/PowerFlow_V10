@@ -1,5 +1,14 @@
 # Journal de reprise · PowerFlow V10
 
+## 2 décembre 2026 — Release Lot 1 « Vérité & Santé »
+
+**Validation.** Suite ciblée : **284 passed**. Rejet des clôtures futures `> 120s`, TTL des vetos, tri déterministe des clôtures simultanées `H4 -> M1`, collisions UTC visibles et mode quantile `hourly_utc`/`global_fallback` dans le cockpit HTML. Health check SQLite en `mode=ro` et ledger news protégé.
+
+**Diagnostic forming.** Dans `v10_forming.db`, le volume évolue en intra-bougie mais les huit forces SDI restent figées jusqu'à la clôture : lecture SDI strictement sur `Closed`.
+
+**R9.** SHA-256 inchangés : `ea/V10_EA.mq4` `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c` ; `ea/V10_EA.ex4` `80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f` ; `core/v10/v10_bridge_v11.py` `f9e72669e3364f7379464cff57ebed6b2a65a73c0acbd3758943782c2f902ddc`.
+
+
 ## 30 novembre 2026 — 21h28 UTC / 22h28 Paris
 
 Archives #2 (23/11, fallback M30) et #3 (27/11, ELIGIBLE FULL, addendum Domino AUD/NZD/GBP → CAD/USD/JPY) consignées dans le Carnet ; compteur Double Aveugle maintenu à **1/10**. Les pistes d'imbrication multi-TF et de coalitions restent des **PISTES**, avec IDENTITÉ TF stricte et quarantaine V8/V9. Fiches HTML autonomes archivées et création de la skill `powerflow-v10-imbrication-coalitions` signalées dans la passation, mais artefacts non localisés dans `docs/V10/` ni dans les skills du dépôt lors de cette vérification. Prochaine vraie Séance #2/10 ciblée sur `2026-07-07` ; cette date précède l'entrée et demande clarification. Trois SHA-256 R9 inchangés (voir `STATE.md` du poste de travail).

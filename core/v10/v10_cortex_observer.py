@@ -35,6 +35,10 @@ LONDON = "Europe/London"
 NEW_YORK = "America/New_York"
 
 
+def _utc_now():
+    return time.time()
+
+
 def observer_output_dir():
     return os.environ.get("V10_CORTEX_OUTPUT_DIR") or str(Path(__file__).resolve().parents[2] / "exports" / "cortex_observer")
 
@@ -886,6 +890,18 @@ class CortexObserver:
                 self._count("errors", key)
             return None
         bar_time = int(bar_time)
+        tf_seconds = TF_SECONDS[tf]
+
+        # A future close must not advance last_bar_time or poison later valid bars.
+        now_ts = int(_utc_now())
+        max_allowed = now_ts + 120
+        if bar_time + tf_seconds > max_allowed:
+            logging.warning("CortexObserver: rejet clôture future %s %s %s (now=%s, max=%s)",
+                            symbol, tf, bar_time + tf_seconds, now_ts, max_allowed)
+            if not bootstrap:
+                self._count("errors", key)
+            return None
+
         previous_time = self.last_bar_time.get(key, 0)
         if bar_time <= previous_time:
             return None
@@ -903,7 +919,6 @@ class CortexObserver:
         tails = self.tail_persistence[symbol][tf]
         utc = datetime.fromtimestamp(bar_time, tz=timezone.utc)
         slot = self._market_slot(utc, tf)
-        tf_seconds = TF_SECONDS[tf]
         bucket_limit = 120 if tf == "m1" else 300
         bucket_capacity = min(self.config.hourly_bucket_days * max(1, 3600 // tf_seconds), bucket_limit)
 
@@ -1145,6 +1160,9 @@ class EyeObserver:
     """Independent, bounded closed-bar state for each GBPUSD timeframe."""
     observe_only = True
 
+    # Veto TTL in seconds (5 bars max for H1/M15)
+    VETO_TTL_SECONDS = {"h1": 5 * 3600, "m15": 5 * 900}
+
     def __init__(self, walls=None):
         from core.v10.v10_htf_walls import HTFWalls
 
@@ -1155,6 +1173,8 @@ class EyeObserver:
         self.last_close = {}
         self.h1_veto = None
         self.eurgbp_veto = None
+        self.h1_veto_ts = None      # timestamp when veto was set
+        self.eurgbp_veto_ts = None  # timestamp when veto was set
         self.last_patterns = {}
         self.tail_runs = defaultdict(dict)
         self.last_spring = None
@@ -1177,9 +1197,19 @@ class EyeObserver:
         from core.v10.v10_db_lens import COALITION_TFS, time_masks
 
         stamp = bar["bar_end_ts"]
+
         if stamp <= self.last_close.get(tf, 0):
             return {}, []
         self.last_close[tf] = stamp
+
+        # Expire vetos based on TTL
+        if self.h1_veto and self.h1_veto_ts is not None and stamp - self.h1_veto_ts >= self.VETO_TTL_SECONDS["h1"]:
+            self.h1_veto = None
+            self.h1_veto_ts = None
+        if self.eurgbp_veto and self.eurgbp_veto_ts is not None and stamp - self.eurgbp_veto_ts >= self.VETO_TTL_SECONDS["m15"]:
+            self.eurgbp_veto = None
+            self.eurgbp_veto_ts = None
+
         if record_wall:
             self.walls.append(tf, bar)
         if tf not in self.series:
@@ -1194,8 +1224,10 @@ class EyeObserver:
             self.tail_runs[tf].clear()
             if tf == "h1":
                 self.h1_veto = None
+                self.h1_veto_ts = None
             if tf == "m15":
                 self.eurgbp_veto = None
+                self.eurgbp_veto_ts = None
             if tf in {"m5", "m15"} and bar["tick_volume"] is not None:
                 volume = bar["tick_volume"]
                 if evaluate:
@@ -1232,11 +1264,15 @@ class EyeObserver:
         point = dict(bar, g_u=gu, d_force=delta, span8=sample.get("span8"),
                      span8_ex_usd=sample.get("span8_ex_usd"))
         if tf == "h1":
-            self.h1_veto = abs(gu) <= 5.0
+            new_veto = abs(gu) <= 5.0
+            self.h1_veto_ts = stamp if new_veto else None
+            self.h1_veto = new_veto
         contradiction = None
         if tf == "m15":
             contradiction = self._eurgbp_contradiction(point, previous)
-            self.eurgbp_veto = contradiction is not None
+            new_veto = contradiction is not None
+            self.eurgbp_veto_ts = stamp if new_veto else None
+            self.eurgbp_veto = new_veto
         bounds = {}
         keys = ["gbp", "usd", "d_gbp", "d_usd", "d_gu"]
         if tf == "h1":
@@ -1249,6 +1285,7 @@ class EyeObserver:
             keys.extend(("d_aud_usd", "d_nzd_usd"))
         if evaluate:
             bounds = self._block_bounds(tf, bar["ts_utc"], keys)
+            metrics["quantile_mode"] = bounds.get("gbp", {}).get("mode", "insufficient")
         else:
             bounds = self._block_bounds(tf, bar["ts_utc"], LEVEL_CURRENCIES)
         levels = {}

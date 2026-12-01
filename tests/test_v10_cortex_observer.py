@@ -39,6 +39,9 @@ from core.v10.v10_cortex_observer import (
 
 @pytest.fixture(autouse=True)
 def isolate_cortex_env(tmp_path, monkeypatch):
+    import core.v10.v10_cortex_observer as observer_module
+    # Historical simulations use fixed dates extending beyond the wall clock.
+    monkeypatch.setattr(observer_module, "_utc_now", lambda: 2_000_000_000)
     monkeypatch.setenv("V10_NEWS_LEDGER_PATH", str(tmp_path / "none"))
     monkeypatch.setenv("V10_CORTEX_OUTPUT_DIR", str(tmp_path / "observer"))
     monkeypatch.setenv("V10_CORTEX_BOOTSTRAP_DB", str(tmp_path / "closed.db"))
@@ -116,6 +119,17 @@ def observer(config):
     obs = CortexObserver(config)
     yield obs
     obs.stop()
+
+
+def test_future_close_rejected_without_blocking_next_bar(observer, monkeypatch):
+    import core.v10.v10_cortex_observer as observer_module
+    now = 1_800_000_000
+    monkeypatch.setattr(observer_module, "_utc_now", lambda: now)
+    forces = {currency: {"value": 50} for currency in observer_module.CURRENCIES}
+    assert observer.process_closed_bar("GBPUSD", "m1", now + 121, 1.3, forces) is None
+    assert ("GBPUSD", "m1") not in observer.last_bar_time
+    observer.process_closed_bar("GBPUSD", "m1", now, 1.3, forces)
+    assert observer.last_bar_time[("GBPUSD", "m1")] == now
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1532,7 +1546,9 @@ class TestCortexLiveIntegration:
                 await module.CortexLive._make_decision(cortex, "h1", 1800000000)
                 cortex._execute_paper_trade("id", "GBPUSD", "h1", "BUY", 1, 1, 1, 1800000000, 1, {})
             asyncio.run(run())
-            assert not cortex.force_history_by_tf
+            assert list(cortex.force_history_by_tf[("GBPUSD", "m1")]["gbp"]) == [20]
+            assert list(cortex.force_history_by_tf[("GBPUSD", "h1")]["gbp"]) == [80]
+            assert ("EURUSD", "m1") not in cortex.force_history_by_tf
             assert cortex.observer.get_stats()["messages_received"] == 6
             assert cortex.get_stats()["risk_status"] is None
             assert cortex.stats["decisions_made"] == cortex.stats["paper_trades"] == 0

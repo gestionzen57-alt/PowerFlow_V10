@@ -1,5 +1,15 @@
 # STATE.md — PowerFlow V10 État Système (2026-11-30)
 
+## 2026-12-02 — Release Lot 1 « Vérité & Santé »
+
+Validation ciblée : **284 passed**. Le lot rejette les clôtures futures de plus de 120 s, applique le TTL des vetos et trie de façon déterministe les clôtures simultanées de H4 vers M1. Le cockpit HTML rend visibles les collisions UTC et le mode de quantile `hourly_utc` ou `global_fallback`. `v10_health_check.py` ouvre SQLite en `mode=ro` et le ledger news est protégé.
+
+Diagnostic empirique sur `v10_forming.db` : le volume bouge en intra-bougie, tandis que les huit forces SDI restent figées jusqu'à la clôture. La lecture SDI se fait donc strictement sur `Closed`.
+
+R9 inchangé (SHA-256) : `ea/V10_EA.mq4` `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c` ; `ea/V10_EA.ex4` `80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f` ; `core/v10/v10_bridge_v11.py` `f9e72669e3364f7379464cff57ebed6b2a65a73c0acbd3758943782c2f902ddc`.
+
+---
+
 > **État consolidé 2026-11-30 16:49 UTC / 17:49 Paris — Projecteur 3 Optiques et coffre-fort documentaire**
 > **Doctrine** : R1-R10 Plein Potentiel — Zéro restriction sauf R10
 

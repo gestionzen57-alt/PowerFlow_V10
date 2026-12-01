@@ -22,7 +22,7 @@ if __package__ in (None, ""):
 
 from core.v10.v10_cortex_observer import EYE_GUIDE, EyeObserver
 from core.v10.v10_db_lens import (
-    HISTORY_DAYS, PRODUCTION_ROOT, REPO_ROOT, clock_labels, cold_connection, default_source_db,
+    HISTORY_DAYS, PRODUCTION_ROOT, REPO_ROOT, TF_SECONDS, clock_labels, cold_connection, default_source_db,
     in_data_dir, latest_close, load_bars, replace_with_retry, time_masks,
 )
 from core.v10.v10_htf_walls import HTFWalls, PIP
@@ -400,7 +400,8 @@ document.getElementById('copy').addEventListener('click', async () => {
 """
 
 
-def _render(target, start, stamp, bars, days, walls, wall, veto, eurgbp_veto, events, watch):
+def _render(target, start, stamp, bars, days, walls, wall, veto, eurgbp_veto, events, watch,
+            conflicts=()):
     masks = time_masks(stamp)
     clock = "<span>Dernière clôture</span>" + "".join(f"<span>{label}</span>" for label in clock_labels(stamp))
     distance = wall["dist_mur_pips"]
@@ -412,6 +413,10 @@ def _render(target, start, stamp, bars, days, walls, wall, veto, eurgbp_veto, ev
         state = "Actif" if active else "Inactif" if active is False else "Indisponible"
         flags.append(f'<section><small>{label.replace(" ", "_") if label.startswith("VETO") else label}</small><strong class="{"active" if active else "clear"}">{state}</strong></section>')
     flags.append(f'<section><small>Mur HTF le plus proche</small><strong>{escape(wall_label)}</strong></section>')
+    flags.append(f'<section><small>Collisions UTC</small><strong>{len(conflicts)}</strong></section>')
+    modes = sorted({metrics.get("quantile_mode", "global_fallback") for rows in days.values()
+                    for _, metrics in rows if metrics.get("quantile_mode")})
+    flags.append(f'<section><small>Quantiles</small><strong>{escape(", ".join(modes) or "Indisponible")}</strong></section>')
     recent = {(event["signature"], event["timeframe"]): event for event in events if 0 <= stamp - event["ts_utc"] <= 3600
               and not event["signature"].startswith("VETO_")}
     summary = " · ".join(f'{sig.split("_")[0]} {e["timeframe"]} {_when(e["ts_utc"])}'
@@ -460,12 +465,16 @@ def render_report(conn, target=None, *, now=None, watch=0):
     if start > now:
         raise ValueError("Date UTC future")
     end = min(start + DAY - 1, now)
-    bars = {tf: load_bars(conn, tf, start - lookback * DAY,
-                          min(now, end + 3600) if tf in {"m1", "m5"} else end)
-            for tf, lookback in HISTORY_DAYS.items()}
+    loaded = {tf: load_bars(conn, tf, start - lookback * DAY,
+                            min(now, end + 3600) if tf in {"m1", "m5"} else end,
+                            return_conflicts=True)
+              for tf, lookback in HISTORY_DAYS.items()}
+    bars = {tf: result[0] for tf, result in loaded.items()}
+    conflicts = [dict(conflict, timeframe=tf.upper()) for tf, result in loaded.items()
+                 for conflict in result[1]]
     ordered = sorted(((bar["bar_end_ts"], tf, bar) for tf, rows in bars.items() for bar in rows
                       if bar["bar_end_ts"] <= end),
-                     key=lambda row: (row[0], row[1] != "h1", row[1]))
+                     key=lambda row: (row[0], -TF_SECONDS[row[1]], row[1]))
     stamps_today = [stamp for stamp, _, _ in ordered if stamp >= start]
     stamp = max(stamps_today, default=start)
     walls = HTFWalls(bars)
@@ -489,7 +498,7 @@ def render_report(conn, target=None, *, now=None, watch=0):
     else:
         wall = {"dist_mur_pips": None}
     return target, _render(target, start, stamp, bars, days, walls, wall, eye.h1_veto,
-                           eye.eurgbp_veto, events, watch)
+                           eye.eurgbp_veto, events, watch, conflicts)
 
 
 def generate(source=None, output=None, target=None, *, watch=0, now=None):
