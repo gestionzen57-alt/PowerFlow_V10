@@ -415,3 +415,21 @@ Configuration : CortexConfig.output_dir / news_ledger_path, variables V10_CORTEX
 Validation avec PYTHONUTF8=1 : observateur + cockpit 106 passed ; suite élargie (ajout cortex, cortex_enrich, cpu_optimizations, bridge_v11_preopening) 136 passed (13.42 s). Endurance 5 000 barres, rotation multisegment, isolation constructeur complet, LKG/DST, NaN/Inf, concurrence/retry Windows et fermeture testés. Aucun accès aux DB live de ce lot. Adaptation du seul test historique Cortex dans tests/test_v10_bridge_v11_preopening.py expressément autorisée par l'utilisateur.
 
 R9 SHA-256 avant/après identiques : MQ4 dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c ; EX4 80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f ; Bridge f9e72669e3364f7379464cff57ebed6b2a65a73c0acbd3758943782c2f902ddc.
+
+## 2026-12-01 — Vase 4 V2 · Cortex observateur statistique
+
+Implémentation `dac7d3c760f906caba7caf8f73a673826753edfe` sur la baseline `f0b8553`. Le Cortex reste en `observe_only=True`.
+
+1. Géométrie du panier avec quatre contrastes ILR à échelle SDI symétrique, dispersion avec et hors USD et compression hors USD à partir de cinq devises lorsque l’USD est à l’écart. Domino utilise des rangs médians et contrôle chaque devise individuellement.
+2. Références de niveau par `(symbol, tf)` et créneau de Londres corrigé du DST. Capacité proportionnelle à la cadence, créneaux de quatre heures en H4 et repli global en D1/W1. Le JSON expose aussi l’heure UTC réelle.
+3. Quantiles EWMA centrés et interpolés avec contrôle de la taille effective de Kish. Vélocités calculées sur des barres adjacentes et comparées à leur créneau. Persistance par côté de queue.
+4. Verrou `forming.` et détections hors échantillon avant ajout de la barre clôturée. Les historiques, compteurs de clôtures et détections sont isolés par symbole et timeframe.
+5. Frontière d’Epps en M1/M5 avec des métriques limitées à GBP/USD et à leur différentiel. Configuration des timeframes normalisée et vérifiée.
+
+JSONL à descripteur persistant et écritures déportées hors de la boucle asyncio. Ledger indexé par intervalles, rechargé par empreinte et tolérant aux erreurs. Le calendrier DST de secours de la bibliothèque standard couvre le rollover du dimanche. Tests d’intégration live regroupés dans la suite Cortex existante.
+
+Validation sous Windows avec `PYTHONUTF8=1`. Suite ciblée `146 passed`. Suite élargie `1603 passed, 3 skipped`, sur une copie de validation avec archive V9 locale et rapport historique du dashboard. L’endurance contrôle un maximum de 105 contextes sur 5 000 barres synthétiques.
+
+Contrôle R9 inchangé. EA MQ4 `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c`, EA EX4 `80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f` et Bridge `f9e72669e3364f7379464cff57ebed6b2a65a73c0acbd3758943782c2f902ddc`.
+
+Le Bridge conserve le PID `49052`. Aucun redémarrage live déclenché. Aucun processus Cortex Live détecté aux contrôles avant et après.
