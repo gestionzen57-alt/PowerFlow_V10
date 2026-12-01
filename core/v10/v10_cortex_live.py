@@ -8,26 +8,27 @@ Architecture: Consomme ZMQ 5555, produit décisions + paper trades, loggue CoT +
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import json
 import logging
 import os
 import random
+import sys
 import time
 import uuid
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Any, Tuple
 
-import numpy as np
 import zmq
 import zmq.asyncio
 
-# Package imports only: importing this module never initializes decision dependencies.
-from core.v10.v10_fatman_v21 import (
-    FATMAN_VERSION, CurrencyForce,
-)
+if TYPE_CHECKING:
+    import numpy as np
+    from core.v10.v10_fatman_v21 import CurrencyForce
+
 from core.v10.v10_cortex_observer import (
     CortexObserver, ObserverConfig, create_observer,
     observer_output_dir, observer_ledger_path, finite_number, valid_bar_time,
@@ -36,6 +37,11 @@ from core.v10.v10_cortex_observer import (
 # ──────────────────────────────────────────────────────────────────────────────
 # CONFIGURATION
 # ──────────────────────────────────────────────────────────────────────────────
+
+def observer_bootstrap_db_path() -> Optional[str]:
+    default = Path(__file__).resolve().parents[2] / "data" / "v10_closed.db"
+    return os.environ.get("V10_CORTEX_BOOTSTRAP_DB", str(default)) or None
+
 
 @dataclass
 class CortexConfig:
@@ -88,11 +94,25 @@ class CortexConfig:
     symbols: List[str] = field(default_factory=lambda: ["GBPUSD"])
     timeframes: List[str] = field(default_factory=lambda: ["m1", "m5", "m15", "m30", "h1", "h4", "d1", "w1"])
     zmq_rcvhwm: int = 1000
+    bootstrap_db_path: Optional[str] = field(default_factory=observer_bootstrap_db_path)
+    heartbeat_sec: float = field(default_factory=lambda: float(os.environ.get("V10_CORTEX_HEARTBEAT_SEC", "300")))
+
+    def __post_init__(self):
+        if not self.observe_only:
+            self.bootstrap_db_path = None
+        if not finite_number(self.heartbeat_sec) or self.heartbeat_sec <= 0:
+            raise ValueError("heartbeat_sec must be positive and finite")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # CHAIN-OF-THOUGHT STRUCTURED LOGGING (R5)
 # ──────────────────────────────────────────────────────────────────────────────
+
+def _fatman_version() -> str:
+    from core.v10.v10_fatman_v21 import FATMAN_VERSION
+
+    return FATMAN_VERSION
+
 
 @dataclass
 class CoTEntry:
@@ -130,7 +150,7 @@ class CoTEntry:
 
     # Metadata
     embedding: Optional[List[float]] = None
-    fatman_version: str = FATMAN_VERSION
+    fatman_version: str = field(default_factory=_fatman_version)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), separators=(",", ":"))
@@ -195,6 +215,8 @@ class ICT_OTEStrategy:
 
     def analyze(self, forces: Dict[str, CurrencyForce], regime: str, regime_prob: float,
                 timestamp: int) -> StrategySignal:
+        from core.v10.v10_fatman_v21 import CurrencyForce
+
         dt = datetime.fromtimestamp(timestamp, tz=timezone.utc)
         hour = dt.hour
 
@@ -240,6 +262,8 @@ class SMC_BOS_Strategy:
 
     def analyze(self, forces: Dict[str, CurrencyForce], regime: str, regime_prob: float,
                 timestamp: int, force_history: Dict[str, List[float]]) -> StrategySignal:
+        from core.v10.v10_fatman_v21 import CurrencyForce
+
         # Simplified SMC: use force velocity as proxy for structure
         gbp_force = forces.get("gbp", CurrencyForce("gbp", 50, 0, 0, 0, 0, 0, False, 0))
         usd_force = forces.get("usd", CurrencyForce("usd", 50, 0, 0, 0, 0, 0, False, 0))
@@ -289,6 +313,8 @@ class RegimeOverlapStrategy:
 
     def analyze(self, forces: Dict[str, CurrencyForce], regime: str, regime_prob: float,
                 timestamp: int) -> StrategySignal:
+        from core.v10.v10_fatman_v21 import CurrencyForce
+
         # Calculate delta forces (GBP vs USD primarily for GBPUSD)
         gbp_force = forces.get("gbp", CurrencyForce("gbp", 50, 0, 0, 0, 0, 0, False, 0)).value
         usd_force = forces.get("usd", CurrencyForce("usd", 50, 0, 0, 0, 0, 0, False, 0)).value
@@ -471,6 +497,8 @@ class RiskParitySizer:
         if min_len < 30:
             return
 
+        import numpy as np
+
         returns_matrix = np.column_stack([
             list(self.returns_history[a])[-min_len:] for a in self.assets
         ])
@@ -490,10 +518,6 @@ class CortexLive:
     def __init__(self, config: CortexConfig):
         self.config = config
         self.running = False
-
-        # ZMQ
-        self.zmq_ctx = zmq.asyncio.Context()
-        self.zmq_sub: Optional[zmq.asyncio.Socket] = None
 
         self.risk_shield = None
         self.paper_ledger = None
@@ -551,6 +575,7 @@ class CortexLive:
         self.pending_decisions: Dict[str, asyncio.Task] = {}
         self._last_bar_time = {}
         self._observer_task = None
+        self._heartbeat_task = None
 
         # Observer (Zone 1, Vase 4) - Pure cognitive observer
         self.observer: Optional[CortexObserver] = None
@@ -563,9 +588,13 @@ class CortexLive:
                 output_dir=config.output_dir,
                 news_ledger_path=config.news_ledger_path,
                 observe_only=True,
+                bootstrap_db_path=config.bootstrap_db_path,
             )
             self.observer = create_observer(obs_config)
             logging.info("Cortex Observer initialized (observe_only mode)")
+
+        self.zmq_ctx = zmq.asyncio.Context()
+        self.zmq_sub: Optional[zmq.asyncio.Socket] = None
 
         # Stats
         self.stats = {
@@ -578,35 +607,87 @@ class CortexLive:
 
     async def start(self):
         self.running = True
-
-        self.zmq_sub = self.zmq_ctx.socket(zmq.SUB)
-        self.zmq_sub.setsockopt(zmq.RCVHWM, max(1, min(self.config.zmq_rcvhwm, 100000)))
-        self.zmq_sub.setsockopt(zmq.LINGER, 0)
-        self.zmq_sub.connect(self.config.zmq_sub_addr)
-        for topic in self.config.topics:
-            self.zmq_sub.setsockopt_string(zmq.SUBSCRIBE, topic)
-        self.zmq_sub.setsockopt(zmq.RCVTIMEO, 1000)
-
-        logging.info(f"Cortex Live started, subscribing to {self.config.zmq_sub_addr}")
-        logging.info(f"Strategies: {list(self.strategies or {})}")
-        logging.info(f"Risk: DD {self.config.max_drawdown_pct}%, Pos {self.config.max_position_pct}%, Lev {self.config.max_leverage}x")
-        logging.info(f"Observe-only mode: {self.config.observe_only}")
-
-        while self.running:
-            try:
-                topic, msg = await self.zmq_sub.recv_multipart()
-                await self._process_message(topic, msg)
-            except zmq.Again:
-                continue
-            except zmq.ZMQError:
+        try:
+            if self.observer is not None:
+                loaded = {}
+                if self.observer.config.bootstrap_db_path:
+                    self._observer_task = asyncio.create_task(asyncio.to_thread(
+                        self.observer.bootstrap_from_closed_db, self.observer.config.bootstrap_db_path))
+                    try:
+                        loaded = await asyncio.shield(self._observer_task)
+                    finally:
+                        if self._observer_task.done():
+                            self._observer_task = None
                 if not self.running:
-                    break
-                raise
-            except Exception as e:
-                logging.error(f"ZMQ error: {e}")
-                await asyncio.sleep(1)
+                    return
+                logging.info("Cortex Observer output_dir=%s bootstrap_bars_by_tf=%s",
+                             Path(self.config.output_dir).resolve(), loaded)
+                self._heartbeat_task = asyncio.create_task(self._heartbeat())
+
+            self.zmq_sub = self.zmq_ctx.socket(zmq.SUB)
+            self.zmq_sub.setsockopt(zmq.RCVHWM, max(1, min(self.config.zmq_rcvhwm, 100000)))
+            self.zmq_sub.setsockopt(zmq.LINGER, 0)
+            self.zmq_sub.connect(self.config.zmq_sub_addr)
+            for topic in self.config.topics:
+                self.zmq_sub.setsockopt_string(zmq.SUBSCRIBE, topic)
+            self.zmq_sub.setsockopt(zmq.RCVTIMEO, 1000)
+
+            logging.info("Cortex Live started, subscribing to %s (observe_only=%s)",
+                         self.config.zmq_sub_addr, self.config.observe_only)
+            next_frame_warning = 0.0
+            while self.running:
+                try:
+                    frames = await self.zmq_sub.recv_multipart()
+                    if len(frames) != 2:
+                        now = time.monotonic()
+                        if now >= next_frame_warning:
+                            logging.warning("Cortex ZMQ: %s frames reçues, 2 attendues", len(frames))
+                            next_frame_warning = now + 60
+                        continue
+                    await self._process_message(*frames)
+                except zmq.Again:
+                    continue
+                except zmq.ZMQError:
+                    if not self.running:
+                        break
+                    raise
+                except Exception:
+                    logging.exception("Cortex ZMQ error")
+                    await asyncio.sleep(1)
+        finally:
+            pending = list(self.pending_decisions.values())
+            self.stop()
+            if self._heartbeat_task is not None:
+                with suppress(asyncio.CancelledError):
+                    await self._heartbeat_task
+                self._heartbeat_task = None
+            if self._observer_task is not None:
+                await self._observer_task
+                self._observer_task = None
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _heartbeat(self):
+        while self.running:
+            await asyncio.sleep(self.config.heartbeat_sec)
+            try:
+                stats = await asyncio.to_thread(self.observer.get_stats)
+                sizes = {symbol: {tf: max(currencies.values(), default=0)
+                                  for tf, currencies in tfs.items()}
+                         for symbol, tfs in stats["history_sizes"].items()}
+                logging.info("Cortex heartbeat msgs=%s closed=%s logged=%s errors=%s uptime=%ss "
+                             "macro_err=%s history_by_tf=%s",
+                             stats["messages_received"], stats["closed_bars_received"],
+                             stats["contexts_logged"], stats["errors"], stats["uptime_sec"],
+                             stats["macro_reload_errors"], sizes)
+            except Exception:
+                logging.exception("Cortex heartbeat failed")
 
     async def _process_message(self, topic: str | bytes, msg: bytes):
+        if self.config.observe_only:
+            prefix = b"closed." if isinstance(topic, bytes) else "closed."
+            if not topic.startswith(prefix):
+                return
         try:
             data = json.loads(msg.decode())
         except (json.JSONDecodeError, UnicodeError):
@@ -621,27 +702,9 @@ class CortexLive:
             finally:
                 if self._observer_task.done():
                     self._observer_task = None
-            if isinstance(topic, bytes):
-                try:
-                    topic = topic.decode("utf-8")
-                except UnicodeError:
-                    return
-            if topic.startswith("closed.") and topic.count(".") == 1:
-                symbol = data.get("symbol")
-                tf = topic.split(".")[1].lower()
-                if isinstance(symbol, str):
-                    key = (symbol.upper(), tf)
-                    stamp = self.observer.last_bar_time.get(key)
-                    if stamp is not None and stamp == data.get("bar_time") and stamp > self._last_bar_time.get(key, 0):
-                        self._last_bar_time[key] = stamp
-                        hist = self.observer.force_history[key[0]][tf]
-                        for ccy, values in hist.items():
-                            force = CurrencyForce(ccy, values[-1], 0, 0, 0, 0, 0, False, 0)
-                            self.latest_forces_by_tf[key][ccy] = force
-                            self.force_history_by_tf[key][ccy].append(force.value)
-                        self.latest_regime_by_tf[key] = data.get("regime", "UNKNOWN")
-                        self.latest_regime_prob_by_tf[key] = data.get("regime_prob", 0.25)
             return
+
+        from core.v10.v10_fatman_v21 import CurrencyForce
 
         if isinstance(topic, bytes):
             topic = topic.decode("utf-8")
@@ -721,6 +784,9 @@ class CortexLive:
         """Core decision logic with CoT logging."""
         if self.config.observe_only:
             return
+        import numpy as np
+        from core.v10.v10_fatman_v21 import CurrencyForce, FATMAN_VERSION
+
         key = (pair, tf)
         latest_forces = self.latest_forces_by_tf[key]
         latest_regime = self.latest_regime_by_tf.get((pair, tf), "UNKNOWN")
@@ -946,6 +1012,8 @@ class CortexLive:
 
     def stop(self):
         self.running = False
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
         for task in list(self.pending_decisions.values()):
             task.cancel()
         self.pending_decisions.clear()
@@ -984,24 +1052,25 @@ async def main():
 
     try:
         await cortex.start()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     except Exception as e:
         logging.error(f"Cortex fatal error: {e}")
         return 1
     finally:
-        pending = list(cortex.pending_decisions.values())
-        try:
-            if cortex._observer_task is not None:
-                await cortex._observer_task
-        finally:
+        if not cortex.zmq_ctx.closed:
             cortex.stop()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
 
     return 0
 
 
+def _run_main():
+    if sys.platform == "win32":
+        if sys.version_info >= (3, 12):
+            return asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    return asyncio.run(main())
+
+
 if __name__ == "__main__":
-    exit_code = asyncio.run(main())
-    exit(exit_code)
+    sys.exit(_run_main())

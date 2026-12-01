@@ -443,3 +443,14 @@ Le digest lit le JSONL daté de l’Observateur, trie les segments, conserve la 
 Validation Windows avec `PYTHONUTF8=1`. Suite ciblée **169 tests passés** (cockpit, digest, Observer). Suite élargie **279 tests passés** (11 modules, dont Bridge préouverture, contrôles de santé, lecteur Fatman et spread). La recette PowerShell 5.1 avec commandes simulées couvre stderr, la continuation après échec du registre, le retour du code d’échec cockpit et l’entrée standard UTF-8.
 
 Archive #06 au statut **PISTES**, hors compteur Double Aveugle maintenu à **1/10**. Bridge PID `49052`, démarré le 30 novembre 2026 à 18:02:57 (Paris), vérifié avant et après. Les trois SHA-256 R9 concordent avec la référence du bloc précédent.
+
+## 2026-12-01 — Zone 1 · Durcissement du préchauffage Cortex V2
+
+Préchauffage SQLite en lecture seule et interruptible, avec normalisation UTC et horaires broker GMT+2/GMT+3, validation avant dédoublonnage et isolation de chaque timeframe. Fenêtres M1/M5 de 10 et 20 jours. Plafond de 120 échantillons par créneau en M1 et de 300 pour les autres TF. En observabilité pure, le filtrage des messages précède leur décodage. Le heartbeat tourne dans une tâche dédiée et les contextes exposent le spread validé.
+
+- Pytest avec Python 3.14 sous Windows avec `PYTHONUTF8=1` — `206 passed in 7.99s`. Le test M1 couvre 20 000 lignes source et contrôle un préchauffage inférieur à 2 s.
+- Base réelle `data/v10_closed.db` en lecture seule — `0.364722300 s`, `{"d1": 282, "h1": 212, "h4": 294, "m1": 3730, "m15": 380, "m30": 300, "m5": 975, "w1": 200}`. `contexts_logged=0`, zéro JSONL créé. Bridge PID `49052` et Cortex PID `49712` présents avant et après le contrôle.
+- SHA-256 R9 conformes aux empreintes certifiées
+  - `V10_EA.mq4` — `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c`
+  - `V10_EA.ex4` — `80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f`
+  - `v10_bridge_v11.py` — `f9e72669e3364f7379464cff57ebed6b2a65a73c0acbd3758943782c2f902ddc`

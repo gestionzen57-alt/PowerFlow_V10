@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import threading
 import time
 from bisect import bisect_right
@@ -190,6 +191,9 @@ class ObserverConfig:
     timeframes: List[str] = field(default_factory=lambda: ["m1", "m5", "m15", "m30", "h1", "h4", "d1", "w1"])
     history_maxlen: int = 200  # bounded deque per (symbol, tf, currency)
 
+    bootstrap_db_path: Optional[str] = field(
+        default_factory=lambda: os.environ.get("V10_CORTEX_BOOTSTRAP_DB") or None)
+
     # Context detection thresholds
     dynamic_extreme_min_bars: int = 15  # need >=15 bars for P10/P90
     basket_node_threshold_pts: float = 4.0  # compression threshold in points
@@ -219,7 +223,7 @@ class ObserverConfig:
     # ─── Acquis #2: Hourly UTC Deseasonalized Quantiles ───
     # Minimum prior samples per London market slot before using seasonal quantiles
     min_hourly_samples: int = 15
-    # Capacity per slot is this many observations times nominal bars per slot.
+    # Capacity per slot scales with cadence, capped at 120 samples in M1 and 300 otherwise.
     hourly_bucket_days: int = 60
 
     # ─── Acquis #3: EWMA Quantiles + Velocity ───
@@ -286,6 +290,7 @@ class ObserverContext:
     observer_version: str = "v2.0.0"
 
     sum8_out_of_range: bool = False
+    spread_points: Optional[float] = None
 
     def to_json(self) -> str:
         return json.dumps(
@@ -573,7 +578,8 @@ class CortexObserver:
             raise ValueError("Invalid ILR floor or basket width")
 
         self._lock = threading.RLock()
-        self._stopped = False
+        self._stop_event = threading.Event()
+        self._next_spread_warning = 0.0
         self.macro_cache = MacroTagCache(config.news_ledger_path, config.macro_tag_window_min)
         self.writer = RotatingJsonlWriter(
             config.output_dir, config.jsonl_max_size_mb, config.jsonl_daily_rotation,
@@ -598,6 +604,132 @@ class CortexObserver:
             "start_time": time.time(),
             "errors": 0,
         }
+
+    def bootstrap_from_closed_db(self, db_path: str | Path) -> dict[str, int]:
+        """Replay bounded closed history into causal state, without live counters or output."""
+        path = Path(db_path)
+        if not path.is_file():
+            logging.warning("Cortex bootstrap: fichier absent %s", path)
+            return {}
+        loaded = {}
+        staged = []
+        conn = None
+        try:
+            conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True,
+                                   timeout=5.0, isolation_level=None)
+            conn.execute("PRAGMA query_only = ON")
+            now = int(time.time())
+            closed_tables = {row[1]: row[4] for row in conn.execute("PRAGMA main.table_list")
+                             if row[2] == "table"}
+            for tf in sorted(self.timeframes):
+                if self._stop_event.is_set():
+                    return {}
+                table = f"closed_{tf}"
+                if table not in closed_tables:
+                    logging.warning("Cortex bootstrap: table absente %s", table)
+                    continue
+                columns = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')}
+                force_columns = [f"f_{c}" for c in CURRENCIES]
+                required = {"symbol", "bar_time", "close", *force_columns}
+                if not required <= columns:
+                    logging.warning("Cortex bootstrap: colonnes manquantes %s: %s", table, sorted(required - columns))
+                    continue
+                duration = TF_SECONDS[tf]
+                days = min(self.config.hourly_bucket_days, {"m1": 10, "m5": 20}.get(tf, 366))
+                span = days * 86400
+                if tf in {"d1", "w1"}:
+                    span = max(span, max(self.config.history_maxlen, self.config.velocity_maxlen + 1) * duration)
+                lower = max(1, now - span)
+                limit = min(250000, 2 * (span // duration + 2))
+                selected = [f'"{c}"' for c in ("bar_time", "close", *force_columns)]
+                selected.extend(f'"{c}"' if c in columns else "NULL" for c in ("created_at", "bar_time_utc"))
+                # Production tables use a unique (symbol, bar_time) key WITHOUT ROWID.
+                tie_column = "bar_time" if closed_tables[table] else "rowid"
+                order = "bar_time DESC" if closed_tables[table] else "bar_time DESC, rowid DESC"
+                projection = ", ".join(selected)
+                check_sum = tf in {"h4", "h1", "m30", "m15"}
+                for symbol in sorted(self.symbols):
+                    best = {}
+                    cursor = conn.execute(
+                        f'SELECT {tie_column}, {projection} FROM "{table}" WHERE symbol=? AND bar_time>=? AND bar_time<=? '
+                        f'ORDER BY {order} LIMIT ?', (symbol, lower, now + 10800, limit))
+                    for tie, raw_stamp, close, *samples, created_at, bar_time_utc in cursor:
+                        if self._stop_event.is_set():
+                            return {}
+                        if not valid_bar_time(raw_stamp) or not finite_number(close) or close <= 0:
+                            continue
+                        utc_stamp = bar_time_utc if valid_bar_time(bar_time_utc) else None
+                        if utc_stamp is None and isinstance(bar_time_utc, str) and bar_time_utc.strip() not in ("", "0"):
+                            try:
+                                parsed = int(self._iso_epoch(bar_time_utc))
+                                utc_stamp = parsed if valid_bar_time(parsed) else None
+                            except (ValueError, OverflowError, OSError):
+                                pass
+                        created = self._created_epoch(created_at) if created_at is not None else None
+                        stamp = raw_stamp
+                        is_legacy = utc_stamp is not None and utc_stamp != raw_stamp
+                        if is_legacy:
+                            stamp = utc_stamp
+                        elif created is not None and stamp + duration > created + 120:
+                            stamp -= 7200
+                            is_legacy = True
+                        if stamp < lower or stamp + duration > now:
+                            continue
+                        values = self._values(dict(zip(CURRENCIES, samples)))
+                        if values is None or (check_sum and not 350 <= math.fsum(values.values()) <= 450):
+                            continue
+                        priority = (is_legacy, -(created if created is not None else float("-inf")), -tie)
+                        if stamp not in best or priority < best[stamp][0]:
+                            best[stamp] = (priority, close, values)
+                    bars = [(stamp, close, values) for stamp, (_, close, values) in sorted(best.items())]
+                    tail_start = 0
+                    for i in range(len(bars) - 1, 0, -1):
+                        if 2 * (bars[i][0] - bars[i - 1][0]) > 3 * duration:
+                            tail_start = i
+                            break
+                    staged.append((symbol, tf, bars, tail_start))
+        except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError) as exc:
+            logging.warning("Cortex bootstrap indisponible %s, démarrage à froid: %s", path, exc)
+            return {}
+        finally:
+            if conn is not None:
+                conn.close()
+
+        # Release the lock between batches so shutdown and snapshots can run.
+        for symbol, tf, bars, tail_start in staged:
+            key = (symbol, tf)
+            loaded.setdefault(tf, 0)
+            for offset in range(0, len(bars), 256):
+                with self._lock:
+                    for index, (stamp, close, values) in enumerate(bars[offset:offset + 256], offset):
+                        if self._stop_event.is_set():
+                            return loaded
+                        if stamp <= self.last_bar_time.get(key, 0):
+                            continue
+                        self._process_closed_bar(symbol, tf, stamp, close, values, 0, "",
+                                                 bootstrap=True, update_tails=index >= tail_start)
+                        if self.last_bar_time.get(key) == stamp:
+                            loaded[tf] += 1
+        if not any(loaded.values()):
+            logging.warning("Cortex bootstrap: aucun historique exploitable dans %s", path)
+        logging.info("Cortex bootstrap %s: bars_by_tf=%s", path, loaded)
+        return loaded
+
+    @staticmethod
+    def _iso_epoch(value):
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return (dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)).timestamp()
+
+    @classmethod
+    def _created_epoch(cls, value):
+        try:
+            stamp = float(value)
+        except (ValueError, TypeError, OverflowError):
+            try:
+                stamp = cls._iso_epoch(value)
+            except (ValueError, TypeError, OverflowError, OSError):
+                return None
+        return (stamp / 1000 if stamp > 1e12 else stamp) if math.isfinite(stamp) else None
 
     @staticmethod
     def _values(forces):
@@ -745,37 +877,46 @@ class CortexObserver:
     def process_closed_bar(
         self, symbol: str, tf: str, bar_time: int, bar_close: float,
         forces: Dict[str, Any], tick_volume: int = 0, fatman_version: str = "",
+        spread_points: Optional[float] = None,
     ) -> Optional[ObserverContext]:
         """Classify against prior closed bars, then add the current sample."""
         with self._lock:
-            if self._stopped:
+            if self._stop_event.is_set():
                 return None
-            return self._process_closed_bar(symbol, tf, bar_time, bar_close, forces, tick_volume, fatman_version)
+            return self._process_closed_bar(
+                symbol, tf, bar_time, bar_close, forces, tick_volume, fatman_version, spread_points,
+            )
 
-    def _process_closed_bar(self, symbol, tf, bar_time, bar_close, forces, tick_volume, fatman_version):
+    def _process_closed_bar(self, symbol, tf, bar_time, bar_close, forces, tick_volume, fatman_version,
+                            spread_points=None, *, bootstrap=False, update_tails=True):
         if not isinstance(symbol, str) or not isinstance(tf, str):
-            self._count("closed_bars_received")
-            self._count("errors")
+            if not bootstrap:
+                self._count("closed_bars_received")
+                self._count("errors")
             return None
         symbol, tf = symbol.upper(), tf.lower()
         key = (symbol, tf)
         if symbol not in self.symbols or tf not in self.timeframes:
-            self._count("closed_bars_received")
-            self._count("errors")
+            if not bootstrap:
+                self._count("closed_bars_received")
+                self._count("errors")
             return None
-        self._count("closed_bars_received", key)
+        if not bootstrap:
+            self._count("closed_bars_received", key)
         if (not valid_bar_time(bar_time) or not finite_number(bar_close) or bar_close <= 0
                 or not isinstance(tick_volume, Integral) or isinstance(tick_volume, bool) or tick_volume < 0
                 or not isinstance(fatman_version, str)):
-            self._count("errors", key)
+            if not bootstrap:
+                self._count("errors", key)
             return None
         bar_time = int(bar_time)
         previous_time = self.last_bar_time.get(key, 0)
         if bar_time <= previous_time:
             return None
-        values = self._values(forces)
+        values = forces if bootstrap else self._values(forces)
         if values is None:
-            self._count("errors", key)
+            if not bootstrap:
+                self._count("errors", key)
             return None
 
         self._ensure_history_structure(symbol, tf)
@@ -787,24 +928,28 @@ class CortexObserver:
         utc = datetime.fromtimestamp(bar_time, tz=timezone.utc)
         slot = self._market_slot(utc, tf)
         tf_seconds = TF_SECONDS[tf]
-        bucket_capacity = self.config.hourly_bucket_days * max(1, 3600 // tf_seconds)
+        bucket_limit = 120 if tf == "m1" else 300
+        bucket_capacity = min(self.config.hourly_bucket_days * max(1, 3600 // tf_seconds), bucket_limit)
 
-        bounds, mode, bars = self._reference_bounds(history, hour_levels, slot, LEVEL_CURRENCIES)
         deltas = {}
         velocity_extreme = None
         if previous_time and 2 * (bar_time - previous_time) <= 3 * tf_seconds:
             last = self.last_forces[key]
             deltas = {c: values[c] - last[c] for c in LEVEL_CURRENCIES}
             deltas["gu"] = deltas["gbp"] - deltas["usd"]
-            vel_bounds, _, _ = self._reference_bounds(velocity, hour_velocity, slot, tuple(deltas))
-            if vel_bounds:
-                velocity_extreme = {f"delta_{c}": self._classify(value, vel_bounds.get(c))
-                                    for c, value in deltas.items()}
+            if not bootstrap:
+                vel_bounds, _, _ = self._reference_bounds(velocity, hour_velocity, slot, tuple(deltas))
+                if vel_bounds:
+                    velocity_extreme = {f"delta_{c}": self._classify(value, vel_bounds.get(c))
+                                        for c, value in deltas.items()}
         else:
             tails.update(dict.fromkeys(LEVEL_CURRENCIES, 0))
-        dynamic = self._level_observation(values, bounds, mode, bars, tails)
-        domino = self._detect_domino_oceanic(history, values) if tf in self.domino_oceanic_tfs else None
-        multi = tf in self.multi_currency_tfs
+        dynamic = None
+        if update_tails:
+            bounds, mode, bars = self._reference_bounds(history, hour_levels, slot, LEVEL_CURRENCIES)
+            dynamic = self._level_observation(values, bounds, mode, bars, tails)
+        domino = self._detect_domino_oceanic(history, values) if not bootstrap and tf in self.domino_oceanic_tfs else None
+        multi = not bootstrap and tf in self.multi_currency_tfs
         cluster = _non_usd_cluster(values, self.config.basket_node_threshold_pts) if multi else []
         basket = self._detect_basket_node(values, cluster) if multi else None
 
@@ -812,6 +957,18 @@ class CortexObserver:
         self._append_sample(velocity, hour_velocity, slot, deltas, bucket_capacity)
         self.last_forces[key] = {c: values[c] for c in LEVEL_CURRENCIES}
         self.last_bar_time[key] = bar_time
+        if bootstrap:
+            return None
+
+        if spread_points is not None:
+            if finite_number(spread_points) and spread_points >= 0:
+                spread_points = round(float(spread_points), 2)
+            else:
+                spread_points = None
+                now = time.monotonic()
+                if now >= self._next_spread_warning:
+                    logging.warning("Observer spread_points invalide (%s %s)", symbol, tf)
+                    self._next_spread_warning = now + 60
 
         velocity_active = velocity_extreme and any(status in {"high", "low"} for status in velocity_extreme.values())
         if not (dynamic or domino or basket or velocity_active):
@@ -826,7 +983,7 @@ class CortexObserver:
             macro_tag=macro_tag, g_u=round(values["gbp"] - values["usd"], 1),
             e_g=round(values["eur"] - values["gbp"], 1) if multi else None,
             sum8=sum8, sum8_out_of_range=sum8 is not None and not 350 <= sum8 <= 450,
-            tick_volume=int(tick_volume), fatman_version=fatman_version,
+            tick_volume=int(tick_volume), fatman_version=fatman_version, spread_points=spread_points,
             basket_dispersion_all=compute_basket_dispersion(values) if multi else None,
             basket_dispersion_ex_usd=compute_basket_dispersion(values, exclude_usd=True) if multi else None,
             basket_node_ex_usd=len(cluster) if multi else None,
@@ -852,7 +1009,7 @@ class CortexObserver:
     def process_message(self, topic: str | bytes, data: Dict[str, Any]) -> Optional[ObserverContext]:
         """Route accepted bridge topics without sampling forming bars or ticks."""
         with self._lock:
-            if self._stopped:
+            if self._stop_event.is_set():
                 return None
             self._count("messages_received")
             try:
@@ -874,6 +1031,7 @@ class CortexObserver:
             return self._process_closed_bar(
                 data.get("symbol"), parts[1], data.get("bar_time"), data.get("close"),
                 data.get("forces"), data.get("tick_volume", 0), data.get("fatman_version", ""),
+                data.get("spread_points"),
             )
 
     def get_stats(self) -> Dict[str, Any]:
@@ -893,8 +1051,8 @@ class CortexObserver:
             }
 
     def stop(self) -> None:
+        self._stop_event.set()
         with self._lock:
-            self._stopped = True
             self.writer.close()
 
 

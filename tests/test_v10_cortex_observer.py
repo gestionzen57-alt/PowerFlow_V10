@@ -37,6 +37,15 @@ from core.v10.v10_cortex_observer import (
 # FIXTURES
 # ──────────────────────────────────────────────────────────────────────────────
 
+@pytest.fixture(autouse=True)
+def isolate_cortex_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("V10_NEWS_LEDGER_PATH", str(tmp_path / "none"))
+    monkeypatch.setenv("V10_CORTEX_OUTPUT_DIR", str(tmp_path / "observer"))
+    monkeypatch.setenv("V10_CORTEX_BOOTSTRAP_DB", str(tmp_path / "closed.db"))
+    monkeypatch.setenv("V10_CORTEX_HEARTBEAT_SEC", "300")
+    monkeypatch.setenv("V10_CORTEX_OBSERVE_ONLY", "1")
+
+
 @pytest.fixture
 def tmp_observer_dir(tmp_path):
     """Temporary directory for observer output."""
@@ -1486,7 +1495,7 @@ class TestCortexLiveIntegration:
         import asyncio
         import builtins
         from unittest.mock import AsyncMock
-        forbidden = ("optuna", "sentence_transformers", "sklearn", "v10_risk_shield", "v10_paper_learning")
+        forbidden = ("numpy", "v10_fatman_v21", "optuna", "sentence_transformers", "sklearn", "v10_risk_shield", "v10_paper_learning")
         original_import = builtins.__import__
         def guarded(name, *args, **kwargs):
             assert not any(part in name for part in forbidden), name
@@ -1516,13 +1525,15 @@ class TestCortexLiveIntegration:
                             "forces": {c: {"value": value} for c in cortex.observer.CURRENCIES}}
                     payload = json.dumps(data).encode()
                     await cortex._process_message(f"forming.{tf}", payload)
-                    assert (symbol, tf) not in cortex.force_history_by_tf
+                    assert tf not in cortex.observer.force_history.get(symbol, {})
                     await cortex._process_message(f"closed.{tf}", payload)
                     await cortex._process_message(f"closed.{tf}", payload)
-                    assert list(cortex.force_history_by_tf[(symbol, tf)]["gbp"]) == [value]
+                    assert list(cortex.observer.force_history[symbol][tf]["gbp"]) == [value]
                 await module.CortexLive._make_decision(cortex, "h1", 1800000000)
                 cortex._execute_paper_trade("id", "GBPUSD", "h1", "BUY", 1, 1, 1, 1800000000, 1, {})
             asyncio.run(run())
+            assert not cortex.force_history_by_tf
+            assert cortex.observer.get_stats()["messages_received"] == 6
             assert cortex.get_stats()["risk_status"] is None
             assert cortex.stats["decisions_made"] == cortex.stats["paper_trades"] == 0
             assert cortex.observer.config.output_dir == str(tmp_path / "out")
@@ -1576,6 +1587,7 @@ class TestCortexLiveIntegration:
         cortex = module.CortexLive(module.CortexConfig(output_dir=str(tmp_path), news_ledger_path=str(tmp_path / "none")))
         cortex.zmq_ctx.term()
         socket = Mock()
+        cortex.observer.config.bootstrap_db_path = None
         socket.recv_multipart = AsyncMock(side_effect=asyncio.CancelledError)
         context = Mock()
         context.socket.return_value = socket
@@ -1590,6 +1602,456 @@ class TestCortexLiveIntegration:
         finally:
             cortex.stop()
         socket.close.assert_called_once_with(linger=0)
+
+
+
+def _bootstrap_db(tmp_path, rows_by_tf, *, name="closed.db", without_rowid=False):
+    import sqlite3
+    path = tmp_path / name
+    with sqlite3.connect(path) as conn:
+        for tf, rows in rows_by_tf.items():
+            conn.execute(f"CREATE TABLE closed_{tf} (symbol TEXT, bar_time INTEGER, close REAL, "
+                         + ", ".join(f"f_{c} REAL" for c in CortexObserver.CURRENCIES)
+                         + ", created_at TEXT, bar_time_utc INTEGER"
+                         + (", PRIMARY KEY (symbol, bar_time)) WITHOUT ROWID" if without_rowid else ")"))
+            conn.executemany(f"INSERT INTO closed_{tf} VALUES ({','.join('?' for _ in range(13))})", rows)
+    return path
+
+
+def _bootstrap_row(stamp, gbp=50, usd=50, *, others=50, created=None, marker=None, symbol="GBPUSD", close=1.3):
+    forces = {c: others for c in CortexObserver.CURRENCIES}
+    forces.update(gbp=gbp, usd=usd)
+    return (symbol, stamp, close, *forces.values(), created, marker)
+
+
+@pytest.mark.parametrize("tf", ["h4", "h1", "m15", "m5", "m1"])
+def test_bootstrap_readonly_multitf_first_live(tmp_path, monkeypatch, tf):
+    import sqlite3
+    import core.v10.v10_cortex_observer as module
+    now = 1800000000
+    monkeypatch.setattr(module.time, "time", lambda: now)
+    tfs = ["h4", "h1", "m15", "m5", "m1"]
+    starts = {t: now - 50 * module.TF_SECONDS[t] for t in tfs}
+    rows = {t: [_bootstrap_row(starts[t] + i * module.TF_SECONDS[t],
+                               gbp=40 + i % 15 + j, usd=60 - i % 15 - j)
+                for i in range(40)] for j, t in enumerate(tfs)}
+    path = _bootstrap_db(tmp_path, rows)
+    before = path.read_bytes()
+    original_connect = sqlite3.connect
+    connections, statements = [], []
+    def readonly_connect(database, **kwargs):
+        assert database == f"{path.resolve().as_uri()}?mode=ro"
+        assert kwargs == {"uri": True, "timeout": 5.0, "isolation_level": None}
+        conn = original_connect(database, **kwargs)
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("CREATE TABLE forbidden (x)")
+        conn.set_trace_callback(statements.append)
+        connections.append(conn)
+        return conn
+    monkeypatch.setattr(module.sqlite3, "connect", readonly_connect)
+    cfg = ObserverConfig(output_dir=str(tmp_path / "out"), news_ledger_path=str(tmp_path / "none"), timeframes=tfs)
+    obs = CortexObserver(cfg)
+    try:
+        assert obs.bootstrap_from_closed_db(path) == dict.fromkeys(tfs, 40)
+        assert statements[0] == "PRAGMA query_only = ON"
+        for t in tfs:
+            assert len(obs.force_history["GBPUSD"][t]["gbp"]) == 40
+            assert obs.hourly_buckets["GBPUSD"][t]["gbp"]
+            assert len(obs.velocity_history["GBPUSD"][t]["gu"]) == 39
+            assert obs.hourly_velocity["GBPUSD"][t]["gu"]
+            assert obs.last_bar_time[("GBPUSD", t)] == starts[t] + 39 * module.TF_SECONDS[t]
+        assert obs.force_history["GBPUSD"]["h4"]["gbp"] is not obs.force_history["GBPUSD"]["h1"]["gbp"]
+        assert obs.stats["contexts_logged"] == obs.stats["closed_bars_received"] == 0
+        assert obs._pair_counts == {}
+        assert not list(tmp_path.rglob("*.jsonl"))
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connections[0].execute("SELECT 1")
+        assert path.read_bytes() == before
+        values = {c: 50 for c in CortexObserver.CURRENCIES}
+        values.update(gbp=90, usd=10)
+        ctx = obs.process_closed_bar("GBPUSD", tf, starts[tf] + 40 * module.TF_SECONDS[tf], 1.3, values)
+        assert ctx.dynamic_extreme
+        assert ctx.quantile_mode in {"hourly_utc", "global_fallback"}
+        assert obs.stats["contexts_logged"] == 1
+        obs.stop()
+        assert len(list((tmp_path / "out").glob("*.jsonl"))) == 1
+    finally:
+        obs.stop()
+
+
+def test_bootstrap_normalization_dedup_validation_and_bounds(tmp_path, monkeypatch):
+    import core.v10.v10_cortex_observer as module
+    now = 1800000000
+    monkeypatch.setattr(module.time, "time", lambda: now)
+    base = now - 86400
+    created = lambda ts: datetime.fromtimestamp(ts, timezone.utc).isoformat()
+    rows = {}
+    for tf in ("h4", "h1", "m30", "m15", "m5", "m1"):
+        duration = module.TF_SECONDS[tf]
+        rows[tf] = [
+            _bootstrap_row(base + 7200, gbp=70, usd=30, created=created(base + duration), marker=base),
+            _bootstrap_row(base, gbp=51, usd=49, created=created(base + duration + 2)),
+            _bootstrap_row(base, gbp=52, usd=48, created=created(base + duration + 1)),
+            _bootstrap_row(base + duration, gbp=58, usd=42, created=created(base + 2 * duration + 1)),
+            _bootstrap_row(base + duration, gbp=59, usd=41, created=created(base + 2 * duration + 2)),
+            _bootstrap_row(base + 2 * duration, gbp=80, usd=80, others=80),
+            _bootstrap_row(base + 3 * duration, gbp=float("nan")),
+            _bootstrap_row(base + 4 * duration, usd=float("inf")),
+            _bootstrap_row(base + 5 * duration, close=float("inf")),
+            _bootstrap_row(now - 70 * 86400),
+            _bootstrap_row(now),  # Not yet closed.
+            _bootstrap_row(base, symbol="EURUSD"),
+        ]
+    path = _bootstrap_db(tmp_path, rows)
+    obs = CortexObserver(ObserverConfig(output_dir=str(tmp_path / "out"), news_ledger_path=str(tmp_path / "none")))
+    try:
+        counts = obs.bootstrap_from_closed_db(path)
+        for tf in rows:
+            assert counts[tf] == (3 if tf in {"m5", "m1"} else 2)
+            history = list(obs.force_history["GBPUSD"][tf]["gbp"])
+            assert history == ([51, 59, 80] if tf in {"m5", "m1"} else [51, 59])
+            assert obs.last_bar_time[("GBPUSD", tf)] == base + (2 if tf in {"m5", "m1"} else 1) * module.TF_SECONDS[tf]
+        assert "EURUSD" not in obs.force_history
+        assert obs.stats["errors"] == obs.stats["contexts_logged"] == 0
+        assert not list(tmp_path.rglob("*.jsonl"))
+        # Repeated bootstrap cannot replay samples already in causal history.
+        assert not any(obs.bootstrap_from_closed_db(path).values())
+    finally:
+        obs.stop()
+
+
+@pytest.mark.parametrize("kind", ["absent", "empty", "corrupt", "missing_table", "missing_columns"])
+def test_bootstrap_cold_fallback(tmp_path, caplog, kind):
+    import sqlite3
+    path = tmp_path / "closed.db"
+    if kind == "empty":
+        path.touch()
+    elif kind == "corrupt":
+        path.write_bytes(b"not a sqlite database")
+    elif kind in {"missing_table", "missing_columns"}:
+        with sqlite3.connect(path) as conn:
+            conn.execute("CREATE TABLE " + ("closed_h1" if kind == "missing_columns" else "other") + " (symbol TEXT)")
+    obs = CortexObserver(ObserverConfig(output_dir=str(tmp_path / "out"), news_ledger_path=str(tmp_path / "none"), timeframes=["h1"]))
+    try:
+        before = path.read_bytes() if path.exists() else None
+        with caplog.at_level(logging.WARNING):
+            assert obs.bootstrap_from_closed_db(path) == {}
+        assert "bootstrap" in caplog.text
+        assert obs.force_history == {}
+        assert obs.stats["contexts_logged"] == 0
+        assert not list(tmp_path.rglob("*.jsonl"))
+        assert (path.read_bytes() if path.exists() else None) == before
+    finally:
+        obs.stop()
+
+
+def test_bootstrap_config_defaults_and_optout(monkeypatch):
+    from core.v10.v10_cortex_live import CortexConfig
+    monkeypatch.delenv("V10_CORTEX_BOOTSTRAP_DB", raising=False)
+    assert ObserverConfig().bootstrap_db_path is None
+    from pathlib import Path
+    assert CortexConfig(observe_only=True).bootstrap_db_path == str(
+        Path(__file__).resolve().parents[1] / "data" / "v10_closed.db")
+    assert CortexConfig(observe_only=False).bootstrap_db_path is None
+    monkeypatch.setenv("V10_CORTEX_BOOTSTRAP_DB", "temporary.db")
+    assert ObserverConfig().bootstrap_db_path == CortexConfig().bootstrap_db_path == "temporary.db"
+    monkeypatch.setenv("V10_CORTEX_BOOTSTRAP_DB", "")
+    assert ObserverConfig().bootstrap_db_path is CortexConfig().bootstrap_db_path is None
+
+
+def test_bootstrap_matches_causal_live_state(tmp_path, monkeypatch):
+    import core.v10.v10_cortex_observer as module
+    monkeypatch.setattr(module.time, "time", lambda: 1800000000)
+    rows = [_bootstrap_row(1799900000 + i * 3600, gbp=45 + i / 2, usd=55 - i / 2) for i in range(25)]
+    path = _bootstrap_db(tmp_path, {"h1": rows})
+    warm = CortexObserver(ObserverConfig(output_dir=str(tmp_path / "warm"), news_ledger_path=str(tmp_path / "none"), timeframes=["h1"]))
+    live = CortexObserver(ObserverConfig(output_dir=str(tmp_path / "live"), news_ledger_path=str(tmp_path / "none"), timeframes=["h1"]))
+    try:
+        warm.bootstrap_from_closed_db(path)
+        for row in rows:
+            live.process_closed_bar(row[0], "h1", row[1], row[2], dict(zip(CortexObserver.CURRENCIES, row[3:11])))
+        for name in ("force_history", "hourly_buckets", "velocity_history", "hourly_velocity",
+                     "tail_persistence", "last_forces", "last_bar_time"):
+            assert getattr(warm, name) == getattr(live, name)
+        assert warm.tail_persistence["GBPUSD"]["h1"]["gbp"] > 0
+        assert not list((tmp_path / "warm").glob("*.jsonl"))
+    finally:
+        warm.stop()
+        live.stop()
+
+
+def test_live_bootstrap_and_idle_heartbeat(tmp_path, monkeypatch, caplog):
+    import asyncio
+    from unittest.mock import Mock, AsyncMock
+    import core.v10.v10_cortex_live as module
+    import core.v10.v10_cortex_observer as observer_module
+
+    path = _bootstrap_db(tmp_path, {"h1": [_bootstrap_row(1700000000 + 3600 * i) for i in range(20)]})
+    monkeypatch.setattr(observer_module.time, "time", lambda: 1700100000)
+    monkeypatch.setenv("V10_CORTEX_HEARTBEAT_SEC", "0.001")
+    cortex = module.CortexLive(module.CortexConfig(
+        bootstrap_db_path=str(path), output_dir=str(tmp_path / "out"),
+        news_ledger_path=str(tmp_path / "none"), timeframes=["h1"]))
+    cortex.zmq_ctx.term()
+    socket = Mock()
+    context = Mock(closed=False)
+    context.socket.return_value = socket
+    context.term.side_effect = lambda: setattr(context, "closed", True)
+    cortex.zmq_ctx = context
+    get_stats = cortex.observer.get_stats
+    stats = Mock()
+
+    def flaky_stats():
+        if stats.call_count == 1:
+            raise RuntimeError("controlled heartbeat failure")
+        return get_stats()
+
+    stats.side_effect = flaky_stats
+    monkeypatch.setattr(cortex.observer, "get_stats", stats)
+    monkeypatch.setattr(module, "CortexLive", lambda cfg: cortex)
+
+    async def run():
+        async def idle():
+            await asyncio.Event().wait()
+
+        frames = iter([[b"extra"], [b"too", b"many", b"frames"]])
+        async def receive():
+            frame = next(frames, None)
+            return frame if frame is not None else await idle()
+
+        socket.recv_multipart = AsyncMock(side_effect=receive)
+        task = asyncio.create_task(module.main())
+        try:
+            async with asyncio.timeout(3):
+                while "history_by_tf={'GBPUSD': {'h1': 20}}" not in caplog.text:
+                    await asyncio.sleep(0.001)
+        finally:
+            task.cancel()
+            assert await task == 0
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(run())
+    assert cortex._heartbeat_task is None
+    assert context.closed
+    assert cortex.observer.stats["contexts_logged"] == 0
+    assert "bootstrap_bars_by_tf={'h1': 20}" in caplog.text
+    assert str((tmp_path / "out").resolve()) in caplog.text
+    assert "controlled heartbeat failure" in caplog.text
+    assert "msgs=0 closed=0 logged=0 errors=0 uptime=" in caplog.text
+    assert "macro_err=0" in caplog.text
+    assert caplog.text.count("frames reçues") == 1
+
+
+def test_live_stop_interrupts_bootstrap_before_socket(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import Mock
+    from core.v10.v10_cortex_live import CortexConfig, CortexLive
+
+    cortex = CortexLive(CortexConfig(output_dir=str(tmp_path), news_ledger_path=str(tmp_path / "none")))
+    cortex.zmq_ctx.term()
+    cortex.zmq_ctx = Mock(closed=False)
+
+    async def run():
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def bootstrap(_):
+            loop.call_soon_threadsafe(started.set)
+            assert cortex.observer._stop_event.wait(timeout=2)
+            return {}
+
+        monkeypatch.setattr(cortex.observer, "bootstrap_from_closed_db", bootstrap)
+        task = asyncio.create_task(cortex.start())
+        await asyncio.wait_for(started.wait(), timeout=2)
+        cortex.stop()
+        await asyncio.wait_for(task, timeout=2)
+
+    asyncio.run(run())
+    cortex.zmq_ctx.socket.assert_not_called()
+    assert cortex._observer_task is None
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "0", "-1", "invalid"])
+def test_invalid_heartbeat_config(monkeypatch, value):
+    from core.v10.v10_cortex_live import CortexConfig
+
+    monkeypatch.setenv("V10_CORTEX_HEARTBEAT_SEC", value)
+    with pytest.raises(ValueError):
+        CortexConfig()
+
+
+@pytest.mark.parametrize("version", [(3, 11), (3, 12), (3, 14)])
+def test_windows_selector_entrypoint(monkeypatch, version):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import core.v10.v10_cortex_live as module
+
+    async def fake_main():
+        return 0
+
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32", version_info=version))
+    monkeypatch.setattr(module, "main", fake_main)
+    policy, selector = object(), object()
+    setter = Mock()
+    run = Mock(side_effect=lambda coro, **kwargs: coro.close() or 0)
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(
+        WindowsSelectorEventLoopPolicy=lambda: policy, set_event_loop_policy=setter,
+        SelectorEventLoop=selector, run=run))
+    assert module._run_main() == 0
+    if version < (3, 12):
+        setter.assert_called_once_with(policy)
+        assert not run.call_args.kwargs
+    else:
+        setter.assert_not_called()
+        assert run.call_args.kwargs == {"loop_factory": selector}
+
+
+def test_bootstrap_readonly_wal_reserved_path(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    import core.v10.v10_cortex_observer as module
+
+    now = 1800000000
+    monkeypatch.setattr(module.time, "time", lambda: now)
+    path = _bootstrap_db(tmp_path, {"m1": [_bootstrap_row(now - 120)]},
+                         name="closed #% archive.db", without_rowid=True)
+    obs = CortexObserver(ObserverConfig(timeframes=["m1"], output_dir=str(tmp_path / "out"),
+                                         news_ledger_path=str(tmp_path / "none")))
+    try:
+        with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+            assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE closed_m1 SET f_gbp=90")
+            before = path.read_bytes()
+            assert obs.bootstrap_from_closed_db(path) == {"m1": 1}
+            assert list(obs.force_history["GBPUSD"]["m1"]["gbp"]) == [50]
+            assert writer.in_transaction and path.read_bytes() == before
+            writer.rollback()
+            assert writer.execute("SELECT f_gbp FROM closed_m1").fetchone() == (50,)
+    finally:
+        obs.stop()
+
+
+def test_bootstrap_utc_summer_native_and_copied_marker(tmp_path, monkeypatch):
+    import core.v10.v10_cortex_observer as module
+
+    now = 1787000000
+    monkeypatch.setattr(module.time, "time", lambda: now)
+    summer = now - 60
+    native = now - 180
+    copied = now - 240
+    fallback = now - 300
+    iso = datetime.fromtimestamp(summer - 60, timezone.utc).isoformat()
+    path = _bootstrap_db(tmp_path, {"m1": [
+        _bootstrap_row(summer + 10800, gbp=54, marker=summer),
+        _bootstrap_row(summer - 60 + 10800, gbp=53, marker=iso),
+        _bootstrap_row(native, gbp=52, marker=native, created=str((native + 60) * 1000)),
+        _bootstrap_row(copied + 7200, gbp=51, marker=copied + 7200, created=str(copied + 60)),
+        _bootstrap_row(fallback + 7200, gbp=50, marker="0", created=str(fallback + 60)),
+        _bootstrap_row(now + 10800, gbp=90, marker=now),
+    ]})
+    obs = CortexObserver(ObserverConfig(timeframes=["m1"], news_ledger_path=str(tmp_path / "none")))
+    try:
+        assert obs.bootstrap_from_closed_db(path) == {"m1": 5}
+        assert obs.last_bar_time[("GBPUSD", "m1")] == summer
+        assert list(obs.force_history["GBPUSD"]["m1"]["gbp"]) == [50, 51, 52, 53, 54]
+    finally:
+        obs.stop()
+
+
+def test_bootstrap_dedup_skips_corrupt_priority_and_uses_rowid(tmp_path, monkeypatch):
+    import core.v10.v10_cortex_observer as module
+
+    now = 1800000000
+    stamp = now - 3600
+    monkeypatch.setattr(module.time, "time", lambda: now)
+    path = _bootstrap_db(tmp_path, {"m15": [
+        _bootstrap_row(stamp, gbp=51, created=stamp + 901),
+        _bootstrap_row(stamp, gbp=52, created=stamp + 901),
+        _bootstrap_row(stamp, gbp=101, created=stamp + 902),
+        _bootstrap_row(stamp, close=0, created=stamp + 903),
+        _bootstrap_row(stamp, others=90, created=stamp + 904),
+        _bootstrap_row(stamp + 900 + 10800, gbp=55, marker=stamp + 900),
+        _bootstrap_row(stamp + 900, gbp=-1),
+    ]})
+    obs = CortexObserver(ObserverConfig(timeframes=["m15"], news_ledger_path=str(tmp_path / "none")))
+    try:
+        assert obs.bootstrap_from_closed_db(path) == {"m15": 2}
+        assert list(obs.force_history["GBPUSD"]["m15"]["gbp"]) == [52, 55]
+        assert obs.get_stats()["errors"] == 0
+    finally:
+        obs.stop()
+
+
+@pytest.mark.parametrize("gap", [False, True])
+def test_bootstrap_live_transition(tmp_path, monkeypatch, gap):
+    import core.v10.v10_cortex_observer as module
+
+    start = 1799900000
+    monkeypatch.setattr(module.time, "time", lambda: start + 40 * 60)
+    rows = [_bootstrap_row(start + i * 60 + (600 if i >= 5 else 0), gbp=40 + i, usd=60 - i)
+            for i in range(25)]
+    path = _bootstrap_db(tmp_path, {"m1": rows})
+    obs = CortexObserver(ObserverConfig(timeframes=["m1"], news_ledger_path=str(tmp_path / "none")))
+    references = obs._reference_bounds
+    evaluated = []
+
+    def spy(history, hourly, slot, currencies):
+        evaluated.append(currencies)
+        return references(history, hourly, slot, currencies)
+
+    monkeypatch.setattr(obs, "_reference_bounds", spy)
+    try:
+        assert obs.bootstrap_from_closed_db(path) == {"m1": 25}
+        assert evaluated == [module.LEVEL_CURRENCIES] * 20
+        previous = obs.tail_persistence["GBPUSD"]["m1"]["gbp"]
+        assert previous > 1
+        values = {c: 50 for c in CortexObserver.CURRENCIES}
+        values.update(gbp=94, usd=6)
+        last = rows[-1][1]
+        for duplicate in (last, last - 60):
+            assert obs.process_closed_bar("GBPUSD", "m1", duplicate, 1.3, values) is None
+        assert obs.tail_persistence["GBPUSD"]["m1"]["gbp"] == previous
+        ctx = obs.process_closed_bar("GBPUSD", "m1", last + (120 if gap else 60), 1.3, values)
+        assert ctx.level_tail_persistence["gbp"] == (1 if gap else previous + 1)
+        assert (ctx.velocity_extreme is None) == gap
+    finally:
+        obs.stop()
+
+
+def test_bootstrap_m1_20000_rows_under_two_seconds(tmp_path, monkeypatch):
+    import time
+    import core.v10.v10_cortex_observer as module
+
+    now = 1800000000
+    monkeypatch.setattr(module.time, "time", lambda: now)
+    rows = (_bootstrap_row(now - i * 60, gbp=40 + i % 21, usd=60 - i % 21)
+            for i in range(1, 20001))
+    path = _bootstrap_db(tmp_path, {"m1": rows}, without_rowid=True)
+    obs = CortexObserver(ObserverConfig(timeframes=["m1"], news_ledger_path=str(tmp_path / "none")))
+    try:
+        started = time.perf_counter()
+        assert obs.bootstrap_from_closed_db(path) == {"m1": 14400}
+        elapsed = time.perf_counter() - started
+        assert elapsed < 2, f"Bootstrap M1: {elapsed:.3f}s"
+        assert obs.get_stats()["contexts_logged"] == 0
+    finally:
+        obs.stop()
+
+
+@pytest.mark.parametrize(("spread", "expected"), [
+    (12.345, 12.35), (0, 0), (None, None), (-1, None), (float("nan"), None),
+    (float("inf"), None), ("12", None), (True, None),
+])
+def test_spread_points_propagation(observer, spread, expected):
+    stamp = 1800000000
+    data = {"symbol": "GBPUSD", "bar_time": stamp, "close": 1.3,
+            "forces": {c: 50 for c in CortexObserver.CURRENCIES}, "spread_points": spread}
+    ctx = observer.process_message(b"closed.h1", data)
+    assert ctx is not None
+    assert ctx.spread_points == expected
+    assert json.loads(ctx.to_json())["spread_points"] == expected
+    assert observer.get_stats()["errors"] == 0
 
 
 if __name__ == "__main__":
