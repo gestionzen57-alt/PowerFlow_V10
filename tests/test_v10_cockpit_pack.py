@@ -1,0 +1,360 @@
+"""Isolated Zone 1 regression tests: tmp_path databases, mocked network only."""
+from contextlib import closing
+import csv
+import importlib.util
+import json
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from http.client import HTTPException
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
+import v10_news_ledger as news
+import v10_cockpit_pack as cp
+
+DAY = datetime(2026, 12, 1, tzinfo=timezone.utc)
+START = int(DAY.timestamp())
+
+
+def bar(tf='h1', ts=START, **changes):
+    value = dict(_tf=tf, bar_time=ts, bar_time_utc=None,
+                 created_at=datetime.fromtimestamp(ts + cp.TF_SECONDS[tf], timezone.utc).isoformat(),
+                 open=1.2, high=1.201, low=1.199, close=1.2, warmup_ok=0,
+                 **{c: 50.0 for c in cp.CURRENCIES})
+    value.update(changes)
+    return value
+
+
+@pytest.fixture(autouse=True)
+def isolation(tmp_path, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = datetime(2026, 12, 2, tzinfo=timezone.utc)
+            return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+    monkeypatch.setattr(cp, 'datetime', Clock)
+    monkeypatch.setattr(news, 'BACKUP_ROOT', tmp_path)
+    monkeypatch.setattr(news, 'LEDGER_PATH', tmp_path / 'ledger.json')
+    monkeypatch.setattr(cp, 'BACKUP_ROOT', tmp_path)
+    monkeypatch.setattr(cp, 'COLD_DB', tmp_path / 'cold.db')
+    monkeypatch.setattr(cp, 'SOURCE_DB', tmp_path / 'source.db')
+    monkeypatch.setattr(cp, 'EXPORT_DIR', tmp_path / 'exports')
+    monkeypatch.setattr(cp, 'LEDGER_PATH', news.LEDGER_PATH)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Real network forbidden')
+    monkeypatch.setattr(news.urllib.request, 'urlopen', forbidden)
+
+
+@pytest.fixture
+def source():
+    with closing(sqlite3.connect(cp.SOURCE_DB)) as conn, conn:
+        for tf in cp.TF_ORDER:
+            cols = ', '.join(c + ' REAL' for c in cp.CURRENCIES)
+            conn.execute(f'CREATE TABLE closed_{tf} (symbol TEXT, bar_time INTEGER, bar_time_utc INTEGER, created_at TEXT, open REAL, high REAL, low REAL, close REAL, warmup_ok INTEGER, {cols})')
+            for i in range(20):
+                ts = START - (20-i) * cp.TF_SECONDS[tf]
+                b = bar(tf, ts, f_gbp=45.0 + cp.TF_ORDER.index(tf), high=1.201+i/10000)
+                insert(conn, tf, b)
+    return cp.SOURCE_DB
+
+
+def insert(conn, tf, b):
+    values = {k: v for k, v in b.items() if not k.startswith('_')}
+    values['symbol'] = cp.SYMBOL
+    conn.execute(f"INSERT INTO closed_{tf} ({','.join(values)}) VALUES ({','.join('?' for _ in values)})", tuple(values.values()))
+
+
+def test_faireconomy_iso_offset_and_nullable_fields():
+    event = {'country': 'USD', 'currency': None, 'title': 'NFP', 'event': None,
+             'date': '2026-07-03T08:30:00-04:00', 'impact': 'High', 'actual': None}
+    assert news.is_tier1_event(event)
+    assert news.normalize_event(event)['event_utc'] == '2026-07-03T12:30:00Z'
+    assert news.normalize_event(event)['title'] == 'NFP'
+    assert not news.is_tier1_event({'country': None, 'impact': None})
+    assert news.normalize_event({'date': None}) is None
+    assert news.parse_event_time('2026-12-01', '12:30').hour == 12
+    assert news.parse_event_time('invalid') is None
+
+
+@pytest.mark.parametrize('utc,hour,zone', [
+    ('2026-01-01T12:00:00Z', 13, 'CET'), ('2026-07-01T12:00:00Z', 14, 'CEST'),
+    ('2026-03-29T00:59:00Z', 1, 'CET'), ('2026-03-29T01:00:00Z', 3, 'CEST'),
+    ('2026-10-25T00:59:00Z', 2, 'CEST'), ('2026-10-25T01:00:00Z', 2, 'CET')])
+def test_paris_dst_and_windows_fallback(monkeypatch, utc, hour, zone):
+    dt = news.parse_event_time(utc)
+    normal = news.paris_time(dt)
+    def missing(*args):
+        raise news.ZoneInfoNotFoundError('no tzdata')
+    monkeypatch.setattr(news, 'ZoneInfo', missing)
+    fallback = news.paris_time(dt)
+    assert fallback.hour == normal.hour == hour
+    assert fallback.tzname() == normal.tzname() == zone
+    assert fallback.timestamp() == dt.timestamp()
+
+
+@pytest.mark.parametrize('error', [HTTPError('url', 500, 'bad', {}, None), URLError('offline'),
+                                   HTTPException('broken'), OSError('socket'),
+                                   json.JSONDecodeError('bad', 'x', 0)])
+def test_network_failure_keeps_ledger(monkeypatch, error):
+    news.LEDGER_PATH.write_bytes(b'old ledger exact bytes')
+    def fail(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(news.urllib.request, 'urlopen', fail)
+    assert news.sync_ledger() == 0
+    assert news.LEDGER_PATH.read_bytes() == b'old ledger exact bytes'
+
+
+def test_sync_idempotent_and_valid_feed(monkeypatch):
+    monkeypatch.setattr(news, 'fetch_economic_calendar', lambda: [None, {'country': 'USD', 'title': 'CPI', 'date': '2026-12-01T08:30:00-05:00', 'impact': 'High'}])
+    assert news.sync_ledger() > 0
+    before = news.LEDGER_PATH.read_bytes()
+    assert news.sync_ledger() == 0
+    assert news.LEDGER_PATH.read_bytes() == before
+
+
+@pytest.mark.parametrize('failure', ['fsync', 'replace'])
+def test_atomic_write_preserves_old_and_cleans_tmp(tmp_path, monkeypatch, failure):
+    path = tmp_path / 'output.txt'
+    path.write_text('old')
+    def fail(*args):
+        raise OSError('disk failure')
+    monkeypatch.setattr(news.os, failure, fail)
+    with pytest.raises(OSError):
+        news.atomic_write(path, 'new')
+    assert path.read_text() == 'old'
+    assert not path.with_name(path.name + '.tmp').exists()
+
+
+def test_atomic_fsync_before_replace(tmp_path, monkeypatch):
+    calls = []
+    real_fsync, real_replace = news.os.fsync, news.os.replace
+    monkeypatch.setattr(news.os, 'fsync', lambda fd: (calls.append('fsync'), real_fsync(fd))[-1])
+    monkeypatch.setattr(news.os, 'replace', lambda a, b: (calls.append('replace'), real_replace(a, b))[-1])
+    news.save_ledger([{'title': 'test'}])
+    assert calls == ['fsync', 'replace']
+    assert json.loads(news.LEDGER_PATH.read_text())[0]['title'] == 'test'
+
+
+def test_cold_backup_readonly_timeout_and_atomic(source, monkeypatch):
+    real = sqlite3.connect
+    calls = []
+    def connect(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real(*args, **kwargs)
+    monkeypatch.setattr(cp.sqlite3, 'connect', connect)
+    assert cp.cold_backup()
+    assert calls[0][0][0] == f'file:{source.as_posix()}?mode=ro'
+    assert calls[0][1] == {'uri': True, 'timeout': 20.0}
+    assert str(calls[1][0][0]).endswith('.tmp')
+    conn = cp.load_cold_db()
+    try:
+        assert conn.execute('SELECT count(*) FROM closed_h1').fetchone()[0] == 20
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute('DELETE FROM closed_h1')
+    finally:
+        conn.close()
+
+
+def test_backup_failure_preserves_cold_and_cockpit(tmp_path, monkeypatch, source):
+    cp.COLD_DB.write_bytes(b'old cold')
+    output = cp.write_cockpit_file('old cockpit', DAY)
+    def fail(*args):
+        raise OSError('swap failed')
+    monkeypatch.setattr(cp.os, 'replace', fail)
+    monkeypatch.setattr(sys, 'argv', ['cockpit', '--live'])
+    assert cp.main() == 1
+    assert cp.COLD_DB.read_bytes() == b'old cold'
+    assert output.read_text() == 'old cockpit'
+    assert not cp.COLD_DB.with_name(cp.COLD_DB.name + '.tmp').exists()
+    # Windows refuses removal if connections are still open.
+    source.unlink()
+
+
+@pytest.mark.parametrize('marker,created,expected', [
+    (123, None, START-7200), (0, None, START-7200),
+    (None, None, START),
+    (None, START+3600, START),
+    (None, START+3600-120, START),
+    (None, START+3600-121, START-7200)])
+def test_gmt2_rule(marker, created, expected):
+    value = bar(bar_time_utc=marker, created_at=created)
+    out = cp.normalize_gmt2_to_utc([value])[0]
+    assert out['ts_utc'] == expected
+    assert out['is_gmt2'] == int(expected != START)
+    assert value['bar_time_utc'] == marker  # Pure normalization, repeatable.
+
+
+def test_dedup_native_first_then_latest_created_tf_identity():
+    native = bar(created_at=START+4000)
+    later = bar(created_at=START+5000, f_gbp=51)
+    broker = bar(ts=START+7200, bar_time_utc=START, created_at=START+9000, f_gbp=99)
+    other = bar('m5', created_at=START+300, f_gbp=42)
+    result = cp.deduplicate_bars(cp.normalize_gmt2_to_utc([broker, native, other, later]))
+    assert len(result) == 2
+    assert {b['_tf']: b['f_gbp'] for b in result} == {'h1': 51, 'm5': 42}
+
+
+@pytest.mark.parametrize('tf', ['h4', 'h1', 'm30', 'm15'])
+def test_sum8_accepts_warmup_zero_and_boundaries(tf):
+    values = [bar(tf, **{c: total/8 for c in cp.CURRENCIES}) for total in (349, 350, 400, 450, 451)]
+    assert len(cp.filter_warmup_sum8(values, tf)) == 3
+
+
+def test_m5_no_blocking_sum8():
+    assert len(cp.filter_warmup_sum8([bar('m5', **{c: 100 for c in cp.CURRENCIES})], 'm5')) == 1
+
+
+@pytest.mark.parametrize('value', [None, float('nan'), float('inf')])
+def test_invalid_ohlc_and_forces(source, value):
+    with closing(sqlite3.connect(source)) as conn, conn:
+        insert(conn, 'h1', bar(ts=START-3600, high=value))
+        insert(conn, 'h1', bar(ts=START-7200, f_gbp=value))
+    assert cp.cold_backup()
+    conn = cp.load_cold_db()
+    try:
+        bars = cp.get_bars(conn, 'h1', DAY)
+        assert all(cp.finite(b['high']) and cp.finite(b['f_gbp']) for b in bars)
+    finally:
+        conn.close()
+
+
+def test_missing_table_and_columns(tmp_path):
+    with closing(sqlite3.connect(tmp_path / 'schema.db')) as conn, conn:
+        assert cp.get_bars(conn, 'h1', DAY) == []
+        conn.execute('CREATE TABLE closed_h1 (bar_time INTEGER)')
+        assert cp.get_bars(conn, 'h1', DAY) == []
+        with pytest.raises(ValueError):
+            cp.get_bars(conn, 'h1;DROP', DAY)
+
+
+def test_atr_uses_last_fifteen():
+    old = [dict(high=10, low=0, close=1.2)] * 10
+    recent = [dict(high=1.201, low=1.199, close=1.2)] * 15
+    assert cp.compute_atr14(old+recent) == 20.0
+    assert cp.compute_atr14(recent[:14]) is None
+    assert cp.compute_atr14([dict(high=None, low=1, close=1)] * 15) is None
+
+
+def test_previous_levels_normalized_deduplicated_last(source):
+    with closing(sqlite3.connect(source)) as conn, conn:
+        for tf in ('d1', 'w1'):
+            ts = START-cp.TF_SECONDS[tf]
+            insert(conn, tf, bar(tf, ts, high=1.9, created_at=datetime.fromtimestamp(START+10, timezone.utc).isoformat()))
+            insert(conn, tf, bar(tf, ts+7200, high=9.9, bar_time_utc=ts, created_at=datetime.fromtimestamp(START+20, timezone.utc).isoformat()))
+    assert cp.cold_backup()
+    conn = cp.load_cold_db()
+    try:
+        levels = cp.get_key_levels(conn, DAY)
+        assert levels['prev_d1_high'] == levels['prev_w1_high'] == 1.9
+    finally:
+        conn.close()
+
+
+def test_unified_live_replay_lookback_ledger_once_and_tf_identity(source, monkeypatch):
+    real_load = cp.load_macro_ledger
+    calls = []
+    monkeypatch.setattr(cp, 'load_macro_ledger', lambda: (calls.append(1), real_load())[-1])
+    text, path = cp.build_cockpit(DAY, export_csv=True)
+    assert len(calls) == 1
+    assert text.count('MURS HTF') == 1
+    assert 'N/A' not in text
+    assert len(text.splitlines()) <= 55
+    assert 'Europe/Paris' in text
+    assert Path(path).exists()
+    conn = cp.load_cold_db()
+    try:
+        for i, tf in enumerate(cp.TF_ORDER):
+            a = cp.analyze_tf(cp.get_bars(conn, tf, DAY), tf, {})
+            assert a['g'] == 45+i
+            assert a['tf'] == tf.upper()
+    finally:
+        conn.close()
+    replay, _ = cp.build_cockpit_replay(DAY)
+    assert 'REPLAY' in replay
+    assert replay.splitlines()[2:] == text.splitlines()[2:]
+
+
+def test_macro_tags_events_fix_rollover_boundaries():
+    events = [{'event_utc': '2026-12-01T12:30:00Z', 'title': 'NFP'}] + news.inject_fixed_windows(DAY)
+    def tag(time):
+        return cp.macro_tag(int(news.parse_event_time('2026-12-01T'+time+'Z').timestamp()), events)
+    assert tag('12:15:00') == 'NFP'
+    assert tag('12:45:00') == 'NFP'
+    assert tag('12:45:01') == ''
+    assert tag('15:45:00') == 'WMR_FIX'
+    assert tag('16:05:00') == 'WMR_FIX'
+    assert tag('16:06:00') == ''
+    assert tag('22:59:00') == 'ROLLOVER'
+    assert tag('23:01:00') == ''
+
+
+def test_csv_macro_tag_and_atomic_publication(source, monkeypatch):
+    with closing(sqlite3.connect(source)) as conn, conn:
+        insert(conn, 'm5', bar('m5', START+12*3600+30*60))
+    news.save_ledger([{'event_utc': '2026-12-01T12:30:00Z', 'title': 'NFP', 'currency': 'USD', 'impact': 'High'}])
+    _, path = cp.build_cockpit(DAY, export_csv=True, replay=True)
+    with Path(path).open(encoding='utf-8', newline='') as stream:
+        rows = list(csv.DictReader(stream))
+    assert any(r['macro_tag'] == 'NFP' and r['tf'] == 'M5' for r in rows)
+    old = Path(path).read_bytes()
+    def fail(*args):
+        raise OSError('swap failed')
+    monkeypatch.setattr(cp, 'cold_backup', lambda: True)
+    monkeypatch.setattr(news.os, 'replace', fail)
+    with pytest.raises(OSError):
+        cp.build_cockpit(DAY, export_csv=True)
+    assert Path(path).read_bytes() == old
+
+
+
+def test_backup_missing_source_keeps_outputs():
+    cp.COLD_DB.write_bytes(b"old cold")
+    path = cp.write_cockpit_file("old cockpit", DAY)
+    assert not cp.cold_backup()
+    assert cp.COLD_DB.read_bytes() == b"old cold"
+    assert path.read_text() == "old cockpit"
+
+
+def test_txt_swap_failure_preserves_cockpit(monkeypatch):
+    path = cp.write_cockpit_file("old cockpit", DAY)
+    def fail(*args):
+        raise OSError("disk error")
+    monkeypatch.setattr(news.os, "replace", fail)
+    with pytest.raises(OSError):
+        cp.write_cockpit_file("new cockpit", DAY)
+    assert path.read_text() == "old cockpit"
+    assert not path.with_name(path.name + ".tmp").exists()
+
+
+def test_backup_destination_open_failure_closes_source(source, monkeypatch):
+    real_connect = cp.sqlite3.connect
+    opened = []
+    def connect(path, **kwargs):
+        if str(path).endswith(".tmp"):
+            raise sqlite3.OperationalError("destination unavailable")
+        conn = real_connect(path, **kwargs)
+        opened.append(conn)
+        return conn
+    monkeypatch.setattr(cp.sqlite3, "connect", connect)
+    assert not cp.cold_backup()
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")
+
+
+def test_raw_broker_boundary_normalized_before_day_filter(source):
+    # UTC 23:00 is stored at 01:00 on the next broker day.
+    raw_ts = START+25*3600
+    with closing(sqlite3.connect(source)) as conn, conn:
+        insert(conn, 'h1', bar('h1', raw_ts, bar_time_utc=START+23*3600, created_at='2026-12-02T00:00:00Z'))
+    assert cp.cold_backup()
+    conn = cp.load_cold_db()
+    try:
+        bars = cp.get_bars(conn, 'h1', DAY)
+        assert bars[-1]['ts_utc'] == START+23*3600
+    finally:
+        conn.close()

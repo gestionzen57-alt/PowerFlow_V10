@@ -158,3 +158,24 @@ Capture live [x] | Simulation/Paper [ ] | Execution Broker [ ]. Health check `--
 **Décision.** Séance #1/10 validée. 12 Lentilles actées comme pistes. Moratoire maintenu. Prochaines 9 séances en Double Aveugle à documenter à froid. Synchronisation du Google Doc miroir déclarée par le Comité Experts.
 
 **Prochaine action.** Alimenter Carnet sur 9 séances suivantes (Double Aveugle) avant toute promotion en règle codifiée. Déploiement Lundi 08:00 UTC inchangé.
+
+
+## 2026-12-01 — Zone 1 : Vases 2+3 intégrés, Frontière d’Or maintenue
+
+Lot local : `scripts/v10_news_ledger.py`, `scripts/v10_cockpit_pack.py`, `scripts/v10_tour_de_controle.ps1`, `tests/test_v10_cockpit_pack.py`.
+Visibilité et mémoire pure : aucune règle binaire de trading, aucun ordre broker, R10 et Cortex inchangés. IDENTITÉ TF stricte ; source live ouverte uniquement en URI `mode=ro`, timeout 20 s ; analyses sur copie froide.
+Ledger : schéma Faireconomy réel, offsets ISO préservés vers UTC, Europe/Paris avec fallback DST européen, conservation en panne réseau, publication atomique fsync + replace.
+Cockpit Live/Replay unifié : normalisation GMT+2 selon marqueur non-NULL ou cohérence created_at, dédoublonnage par TF/UTC (UTC natif prioritaire puis created_at récent), sum8 350–450 sans rejet warmup_ok=0 sur H4/H1/M30/M15 et sans blocage sum8 M5. Lookbacks propres à chaque TF, ATR14 sur les 15 dernières barres closes, Prev D1/W1 sur la dernière barre close antérieure, MURS HTF unique, ledger lu une fois, TXT/CSV atomiques.
+Preuve : `PYTHONUTF8=1; pytest -q tests/test_v10_cockpit_pack.py` : **43 passed (0.73 s)** ; bases exclusivement tmp_path, aucun réseau réel dans les tests.
+Dry-run réel : news `--sync` code 0 (13 événements au total), cockpit `--live` code 0 ; `D:/Backup_V10/export_froid/cockpit_2026-12-01.txt` contient W1/D1/H4/H1/M30/M15/M5, ATR14 numériques, aucun N/A et un seul en-tête MURS HTF. Source live jamais écrite par ce lot.
+R9 SHA-256 avant/après identiques : MQ4 `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c` ; EX4 `80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f` ; Bridge `f9e72669e3364f7379464cff57ebed6b2a65a73c0acbd3758943782c2f902ddc`.
+
+### Mini-audit Cortex Live — plan proposé, aucune implémentation
+
+- Conserver `observe_only=True` et créer la branche observation avant tout moteur décisionnel ; en observation, ne pas initialiser PaperLearningLedger, stratégies, risk sizing ni embeddings. Aujourd’hui le constructeur initialise encore ces composants malgré le garde-fou décisionnel.
+- Raccorder le capteur à `_process_message` sur forming/closed (Vase 1), avec clés `(symbol, tf)` validées, horodatage UTC canonique, forces séparées et distinction forming/closed ; les dictionnaires actuels sont seulement indexés par TF.
+- Produire des mesures descriptives par TF : extrêmes dynamiques sur fenêtres bornées, écarts/vélocités et séquence AUD/NZD pour le domino, distances et groupes de forces <4 pts ; aucune traduction BUY/SELL/WAIT ni score de décision.
+- Joindre le `macro_tag` du Vase 2 (Tier-1 ±15 min, fenêtres Fix), via cache ledger rechargé seulement à modification ; écrire un JSONL observation versionné hors data/, distinct du CoT décisionnel, avec provenance, qualité et UTC/Paris.
+- Borner TF/devises/symboles, deques, file JSONL et HWM ZMQ ; dédupliquer/throttler forming, rotation/rétention disque, compteurs de pertes, fermeture en finally. Tester replay synthétique, isolation TF/symbole et endurance mémoire, sans DB live ni réseau.
+
+Prochaine action : implémenter et tester ce capteur dans un lot séparé explicitement autorisé ; poursuivre les confrontations Double Aveugle, sans promotion en règle binaire.
