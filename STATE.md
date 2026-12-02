@@ -1,5 +1,11 @@
 # STATE.md — PowerFlow V10 État Système (2026-11-30)
 
+## 2026-12-02 — Release Brief Flash V10 · volume et veille
+
+`scripts/v10_brief_flash.py` affiche un support sous le prix en biais haussier et une résistance au-dessus en biais baissier sur la ligne `✘ SI`. La fiche et l’aperçu Telegram ajoutent le VWAP jour M5 ±1σ, le POC M1 et le VolZ M5 sur les clôtures du jour UTC hors rollover, lues sur une copie SQLite native en lecture seule.
+
+En observation seule, `--watch` actualise la fiche après les clôtures M15, avec copie Drive si configurée. En semaine, les notifications suivent les créneaux Paris et utilisent uniquement `sendMessage`. Aucun appel à `getUpdates`. Audit Tour de Contrôle validé, **77/77 tests réussis** et dry-run sur copie froide validé.
+
 ## 2026-12-02 — Brief Flash V10 · Telegram mobile
 
 Telegram affiche 8 lignes en observation seule. L’heure de Paris apparaît en premier, suivie du feu et de son motif, des forces par étage, des niveaux en pips, des deux scénarios conditionnels et du prochain veto. Le panier reste limité à M15 et au-dessus. Le duo M5/M1 sert à lire le prix et l’effort à court terme.

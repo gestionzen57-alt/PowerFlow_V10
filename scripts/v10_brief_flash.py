@@ -7,9 +7,11 @@ import math
 import os
 import sqlite3
 import sys
+import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from statistics import median
+from statistics import mean, median, pstdev
 from tempfile import NamedTemporaryFile
 from typing import NamedTuple
 
@@ -29,6 +31,7 @@ BASKET_TFS = TFS[:5]
 TELEGRAM_GAP_TFS = ("h4", "h1", "m30", "m15")
 LATEST_NAME = "brief_flash_latest.txt"
 UNAVAILABLE = "—"
+WATCH_NOTICES = {(16, 35): "Pré-alerte WMR Fix", (17, 6): "Levée WMR Fix"}
 SESSIONS = (
     (420, 600, "LONDRES (Fiable)", "🌅 LONDRES"),
     (600, 720, "MI-LONDRES (TickVol prudent)", "⏳ MI-LONDRES (vol prudent)"),
@@ -168,6 +171,64 @@ def range_pips(bar):
 
 def rollover(stamp):
     return 21 * 3600 <= stamp % 86400 < 23 * 3600
+
+
+class VolumeWeight(NamedTuple):
+    vwap: float | None
+    sigma: float | None
+    poc: float | None
+    vol_z: float | None
+
+
+def volume_weight(bars, now):
+    end = int(now.timestamp())
+    day_start = end // 86400 * 86400
+
+    def closed_today(tf):
+        return [bar for bar in bars[tf] if day_start <= bar["ts_utc"]
+                and bar["bar_end_ts"] <= end and not rollover(bar["ts_utc"])]
+
+    m5 = closed_today("m5")
+    weighted_prices = [
+        ((bar["high"] + bar["low"] + bar["close"]) / 3, bar["tick_volume"])
+        for bar in m5 if bar.get("tick_volume") and range_pips(bar) is not None
+    ]
+    total_volume = math.fsum(volume for _, volume in weighted_prices)
+    vwap = sigma = None
+    if total_volume:
+        vwap = math.fsum(price * volume for price, volume in weighted_prices) / total_volume
+        sigma = math.sqrt(math.fsum(volume * (price - vwap) ** 2 for price, volume in weighted_prices)
+                          / total_volume)
+
+    bins = Counter()
+    for bar in closed_today("m1"):
+        if bar.get("tick_volume"):
+            # Le close représente la bougie, arrondi au pip le plus proche.
+            pip_bin = math.floor(round(bar["close"] / PIP, 10) + 0.5)
+            bins[pip_bin] += bar["tick_volume"]
+    poc_bin = max(bins, key=lambda bucket: (bins[bucket], -bucket), default=None)
+    poc = poc_bin * PIP if poc_bin is not None else None
+
+    # Les 20 clôtures précédentes définissent le référentiel de la dernière M5.
+    volumes = [bar.get("tick_volume") for bar in m5[-21:]]
+    vol_z = None
+    if len(volumes) == 21 and None not in volumes:
+        baseline, current = volumes[:-1], volumes[-1]
+        spread = pstdev(baseline)
+        if spread:
+            vol_z = (current - mean(baseline)) / spread
+    return VolumeWeight(vwap, sigma, poc, vol_z)
+
+
+def volume_lines(weight):
+    vwap, sigma, poc, vol_z = weight
+    band = UNAVAILABLE if sigma is None else f"{vwap - sigma:.5f}–{vwap + sigma:.5f}"
+    z = UNAVAILABLE if vol_z is None else f"{vol_z:+.1f}σ"
+    report = (f"Volume UTC · VWAP jour M5 {fmt(vwap, '.5f')} (±1σ {band})"
+              f" · POC M1 {fmt(poc, '.5f')} · VolZ M5 {z}")
+    compact_vwap = UNAVAILABLE if vwap is None else f"{vwap:.5f} (±{sigma / PIP:.1f}p)"
+    telegram = f"📊 VWAP {compact_vwap} · POC {fmt(poc, '.5f')} · VolZ {z}"
+    return report, telegram
 
 
 def database_freshness(m1, now):
@@ -390,14 +451,17 @@ def build_report(bars, now):
     coalition_line = f"EUR-GBP · H1 {coalition(latest['h1'])} · M30 {coalition(latest['m30'])}"
     effort = m5_effort(bars["m5"])
     micro, regime = microscope(bars["m5"], effort=effort)
+    weight = volume_weight(bars, now)
+    volume_line, mobile_volume = volume_lines(weight)
     calendar = macro_context(now)
     macro, alert, veto = macro_lines(now, calendar)
     lines.extend(["", "Cascade · OBSERVATION_ONLY", glue_line, cascade_line, "",
                   "Panier · E_max et pôle dominant", " · ".join(basket[:3]), " · ".join(basket[3:]),
                   coalition_line, "",
-                  micro, regime, "", macro, alert, veto])
+                  micro, regime, volume_line, "", macro, alert, veto])
     telegram = build_telegram(bars, now, mobile_session, db_alert, latest, changes,
-                              cascade, ages[0], basket_available, ghosts, effort, calendar)
+                              cascade, ages[0], basket_available, ghosts, effort, calendar,
+                              weight.vwap, mobile_volume)
     return "\n".join(lines) + "\n", telegram
 
 
@@ -437,32 +501,53 @@ def telegram_light(session, veto, alerts, h1_gap, ghosts, cascade, nearest, volu
     return f"🟡 PRÉPARE / SURVEILLE — {reason}"
 
 
-def telegram_conditions(price, levels, direction, nearest, cascade):
-    if price is None or not levels:
+def structural_invalidation(bars, price, levels, direction, vwap):
+    if price is None:
+        return "❌ SI · invalidation structurelle indisponible"
+    edge = "low" if direction > 0 else "high"
+    candidates = [(level, key.split("_")[1].upper()) for key, level in levels.items()
+                  if key.startswith("prev_") and key.endswith(f"_{edge}")]
+    candidates.extend((bar.get(edge), tf.upper()) for tf in ("m15", "h1") for bar in bars[tf][-4:])
+    candidates.extend(((levels.get(f"session_{edge}"), "Jour"), (vwap, "VWAP jour")))
+    # Le seuil affiché à cinq décimales doit lui aussi rester du bon côté.
+    candidates = [(level, label) for level, label in candidates if level is not None
+                  and (round(price, 5) - round(level, 5)) * direction > 0]
+    if not candidates:
+        return "❌ SI · invalidation structurelle indisponible"
+    pivot, label = min(candidates, key=lambda item: abs(item[0] - price))
+    side = "dessous" if direction > 0 else "dessus"
+    structure = "support" if direction > 0 else "résistance"
+    return (f"❌ SI M5 clôture au-{side} de {pivot:.5f} ({structure} {label})"
+            " ➡️ biais invalidé")
+
+
+def telegram_conditions(bars, price, levels, direction, nearest, cascade, vwap):
+    invalidation = structural_invalidation(bars, price, levels, direction, vwap) if direction else None
+    if price is None:
         return ("✅ SI les clôtures M5 et M1 convergent ➡️ mouvement à confirmer",
-                "❌ SI elles divergent ➡️ sens indécis")
+                invalidation or "❌ SI elles divergent ➡️ sens indécis")
     walls = [level for key, level in levels.items() if key.startswith("prev_")]
-    if walls and nearest < CLEARANCE_PIPS:
+    if walls and nearest is not None and nearest < CLEARANCE_PIPS:
         pivot = min(walls, key=lambda level: abs(level - price))
         side = "dessus" if pivot <= price else "dessous"
         inverse = "dessous" if side == "dessus" else "dessus"
         return (f"✅ SI M5 rejette {pivot:.5f} et M1 tient au-{side} ➡️ rejet confirmé",
-                f"❌ SI M5 clôture au-{inverse} de {pivot:.5f} ➡️ mur franchi")
+                invalidation or f"❌ SI M5 clôture au-{inverse} de {pivot:.5f} ➡️ mur franchi")
     if direction == 0:
+        if not levels:
+            return ("✅ SI les clôtures M5 et M1 convergent ➡️ mouvement à confirmer",
+                    "❌ SI elles divergent ➡️ sens indécis")
         return ("✅ SI M5 sort du range du jour et M1 tient ➡️ sortie confirmée",
                 "❌ SI M5 réintègre le range ➡️ retour à l’équilibre")
     higher = direction > 0
-    side, inverse = ("dessus", "dessous") if higher else ("dessous", "dessus")
     day_edge = levels.get("session_high" if higher else "session_low")
     candidates = [level for level in (*walls, day_edge)
                   if level is not None and (level - price) * direction >= 0]
     pivot = min(candidates, key=lambda level: abs(level - price), default=price)
     if cascade == "SATURATION":
-        return (f"✅ SI M5 rejette {pivot:.5f} et M1 suit ➡️ extension freinée",
-                f"❌ SI M5 clôture au-{side} de {pivot:.5f} et M1 tient ➡️ extension reprise")
+        return f"✅ SI M5 rejette {pivot:.5f} et M1 suit ➡️ extension freinée", invalidation
     trend = "hausse" if higher else "baisse"
-    return (f"✅ SI M5 franchit {pivot:.5f} et M1 tient ➡️ {trend} prolongée",
-            f"❌ SI M5 repasse au-{inverse} de {pivot:.5f} ➡️ poursuite démentie")
+    return f"✅ SI M5 franchit {pivot:.5f} et M1 tient ➡️ {trend} prolongée", invalidation
 
 
 def telegram_when(now, calendar):
@@ -486,7 +571,7 @@ def telegram_when(now, calendar):
 
 
 def build_telegram(bars, now, session, db_alert, latest, changes,
-                   cascade, age, basket_available, ghosts, effort, calendar):
+                   cascade, age, basket_available, ghosts, effort, calendar, vwap, mobile_volume):
     m1, levels = price_levels(bars, now, "m1")
     price = m1.get("close")
     nearest = levels.get("dist_mur_min_pips")
@@ -538,8 +623,8 @@ def build_telegram(bars, now, session, db_alert, latest, changes,
              f" | Bas D1/W1 {level_label(low)}"
              f" | Jour {fmt(levels.get('session_low'), '.5f')}–{fmt(levels.get('session_high'), '.5f')}")
     return "\n".join((header, light, "📊 " + " | ".join(floors), why, where,
-                      *telegram_conditions(price, levels, direction, nearest, cascade),
-                      telegram_when(now, calendar)))
+                      *telegram_conditions(bars, price, levels, direction, nearest, cascade, vwap),
+                      telegram_when(now, calendar), mobile_volume))
 
 
 def atomic_write(path, content):
@@ -579,13 +664,7 @@ def send_flash(message):
         return False
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out-dir", type=Path, default=EXPORT_DIR)
-    parser.add_argument("--drive-dir", type=Path)
-    parser.add_argument("--send-telegram", action="store_true")
-    parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args(argv)
+def run_cycle(args, *, refresh=True, notify=False, notice=None):
     try:
         with lens.cold_connection(SOURCE_DB) as conn:
             now = datetime.now(UTC)
@@ -600,23 +679,77 @@ def main(argv=None):
         print("\nAperçu Telegram")
         print(telegram)
         return 0
-    try:
-        atomic_write(args.out_dir / f"brief_flash_{now:%Y-%m-%d_%H%M}.txt", report)
-        atomic_write(args.out_dir / LATEST_NAME, report)
-    except (OSError, ValueError):
-        print("Écriture de la fiche impossible.", file=sys.stderr)
-        return 1
-    drive_env = os.environ.get("V10_DRIVE_EXPORTS_DIR")
-    drive = args.drive_dir or (Path(drive_env) if drive_env else None)
-    if drive is not None:
+    if refresh:
         try:
-            if drive.is_dir() and drive.resolve() != args.out_dir.resolve():
-                atomic_write(drive / LATEST_NAME, report)
+            if not args.watch:
+                atomic_write(args.out_dir / f"brief_flash_{now:%Y-%m-%d_%H%M}.txt", report)
+            atomic_write(args.out_dir / LATEST_NAME, report)
         except (OSError, ValueError):
-            print("Copie Drive indisponible.", file=sys.stderr)
-    if args.send_telegram and not send_flash(telegram):
+            print("Écriture de la fiche impossible.", file=sys.stderr)
+            return 1
+        drive_env = os.environ.get("V10_DRIVE_EXPORTS_DIR")
+        drive = args.drive_dir or (Path(drive_env) if drive_env else None)
+        if drive is not None:
+            try:
+                if (args.drive_dir is not None or drive.is_dir()) and drive.resolve() != args.out_dir.resolve():
+                    atomic_write(drive / LATEST_NAME, report)
+            except (OSError, ValueError):
+                print("Copie Drive indisponible.", file=sys.stderr)
+    if notice:
+        header, rest = telegram.split("\n", 1)
+        telegram = f"{header} · {notice}\n{rest}"
+    if notify and not send_flash(telegram):
         print("Envoi Telegram indisponible.", file=sys.stderr)
     return 0
+
+
+def watch_slot(paris, interval):
+    if paris.weekday() >= 5:
+        return False, False, None
+    minute = int(paris.timestamp()) // 60
+    refresh = (minute - 1) % interval == 0
+    notice = WATCH_NOTICES.get((paris.hour, paris.minute))
+    notify = notice is not None or (8 <= paris.hour <= 20 and paris.minute == 1)
+    return refresh, notify, notice
+
+
+def watch(args):
+    last_slot = None
+    try:
+        while True:
+            slot = datetime.now(UTC).replace(second=0, microsecond=0)
+            paris = news.paris_time(slot)
+            refresh, notify, notice = watch_slot(paris, args.interval_min)
+            if args.once:
+                if paris.weekday() >= 5:
+                    return 0
+                return run_cycle(args, notify=notify, notice=notice)
+            if (refresh or notify) and (last_slot is None or slot > last_slot):
+                last_slot = slot
+                run_cycle(args, refresh=refresh, notify=notify, notice=notice)
+            next_minute = slot + timedelta(minutes=1)
+            time.sleep(max(0, (next_minute - datetime.now(UTC)).total_seconds()))
+    except KeyboardInterrupt:
+        return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out-dir", type=Path, default=EXPORT_DIR)
+    parser.add_argument("--drive-dir", type=Path)
+    parser.add_argument("--send-telegram", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--watch", action="store_true", help="Actualise la fiche et publie aux créneaux Paris")
+    parser.add_argument("--interval-min", type=int, default=15, help="Minutes entre deux actualisations en veille")
+    parser.add_argument("--once", action="store_true", help="Exécute un seul cycle de veille en semaine")
+    args = parser.parse_args(argv)
+    if args.interval_min < 1:
+        parser.error("--interval-min doit être positif")
+    if args.once and not args.watch:
+        parser.error("--once nécessite --watch")
+    if args.watch and not args.dry_run:
+        return watch(args)
+    return run_cycle(args, notify=args.send_telegram)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,11 @@
 # Journal de reprise · PowerFlow V10
 
+## 2 décembre 2026 — Release Brief Flash V10
+
+Audit Tour de Contrôle validé pour `scripts/v10_brief_flash.py`. La ligne Telegram `✘ SI` utilise une invalidation structurelle du bon côté du prix. La fiche et Telegram affichent le VWAP jour M5 ±1σ, le POC M1 et le VolZ M5. Le mode `--watch` publie la fiche atomiquement après les clôtures M15 et envoie aux créneaux Paris via `sendMessage`. Aucun appel à `getUpdates`.
+
+Recette en observation seule. `pytest tests/test_v10_brief_flash.py` a donné **77/77 tests réussis**, dont un cycle `--watch --once` avec envoi simulé. Le dry-run a utilisé une copie froide en lecture seule. La release Git ne requiert aucune intervention sur Bridge ou Cortex.
+
 ## 2 décembre 2026, 13 h 09 Paris — Brief Flash Telegram mobile
 
 Le dry-run a produit 8 lignes Telegram et un feu jaune pour une amorce avec M1 à contre-sens. Le WMR Fix apparaît à 16 h 45 Paris. Les 58 tests ciblés couvrent les trois feux, les seuils, l’heure d’été et le rendu de la fiche. La fiche complète compte 34 lignes et sa comparaison sur la même copie SQLite est identique octet pour octet. Les empreintes R9 et Risk Shield R10 concordent. La recette a utilisé le mode observation seule, sans envoi Telegram ni intervention sur les processus live.

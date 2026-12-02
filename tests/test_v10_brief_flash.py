@@ -1,4 +1,3 @@
-import hashlib
 import json
 import re
 import sqlite3
@@ -258,23 +257,23 @@ def test_telegram_feux(tmp_path, monkeypatch, changes, light, motif):
     assert posture.startswith(light) and motif in posture
 
 
-def test_telegram_mobile_et_fiche_inchangee(tmp_path, monkeypatch):
+def test_telegram_mobile_et_fiche(tmp_path, monkeypatch):
     monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
     report, telegram = flash.build_report(mobile_bars(delay=6), NOW)
     lines = telegram.splitlines()
-    assert len(lines) == 8
+    assert len(lines) == 9
     assert lines[0] == "🇬🇧🇺🇸 GBP/USD · 13:00 Paris (12:00U) · 🔥 OVERLAP NY · ⚠️ DB FIGÉE (+6.00 min)"
     assert lines[2] == "📊 H4 -20.0 ↘ | H1 +10.0 ↗ | M30 +25.0 ↗ (AMORCE · 2 boug.) | M15 +10.0"
     assert lines[3] == "🧠 POURQUOI · Bloc EU uni · Panier sain · M5 Respire"
     assert lines[4] == ("🧱 OÙ (1.30100 · Espace libre 10.0p) · Haut D1 1.30400 (+30.0p)"
                         " | Bas D1/W1 1.30000 (-10.0p) | Jour 1.30000–1.30100")
     assert "✅ SI M5 franchit 1.30100 et M1 tient" in lines[5]
-    assert "❌ SI M5 repasse au-dessous de 1.30100" in lines[6]
+    assert "❌ SI M5 clôture au-dessous de 1.30067 (support VWAP jour)" in lines[6]
     assert lines[7].endswith("⛔ Prochain veto : WMR FIX 16:45 Paris")
     assert not any(term in telegram for term in ("KER", "dLogit", "vol_rel"))
-    assert len(report.splitlines()) <= 35
-    # Empreinte du rapport UTF-8 produit sur ces mêmes barres avant le changement Telegram.
-    assert hashlib.sha256(report.encode("utf-8")).hexdigest() == "056a798ebade3b4de48a8e90044a3cc179cb7a25e7668e9182d3d86a977d52ee"
+    assert len(report.splitlines()) <= 36
+    assert "📊 VWAP 1.30067 (±0.0p) · POC 1.30100 · VolZ —" == lines[8]
+    assert "Volume UTC · VWAP jour M5 1.30067 (±1σ 1.30067–1.30067) · POC M1 1.30100 · VolZ M5 —" in report
 
 
 @pytest.mark.parametrize(("hour", "minute", "session", "light", "motif"), [
@@ -346,14 +345,76 @@ def test_macro_du_jour_alerte_et_veto(tmp_path, monkeypatch):
     assert "Veto en cours · WMR_FIX" in veto and "ROLLOVER" in veto
 
 
+@pytest.mark.parametrize(("m30", "high", "phrase"), [
+    (75, 1.309, "au-dessous de 1.30070 (support M15)"),
+    (25, 1.309, "au-dessus de 1.30120 (résistance H1)"),
+])
+def test_invalidation_structurelle_telegram(tmp_path, monkeypatch, m30, high, phrase):
+    monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
+    bars = mobile_bars(m30=m30)
+    bars["m1"].insert(0, bar(STAMP - 120, "m1", close=high, spread=100))
+    bars["m15"][-1].update(low=1.30070)
+    bars["h1"][-1].update(high=1.30120)
+    _, telegram = flash.build_report(bars, NOW)
+    assert "Jour 1.29900–1.30900" in telegram
+    assert phrase in telegram.splitlines()[6]
+
+
+def test_invalidation_ignore_seuil_egal_ou_du_mauvais_cote():
+    bars = {"m15": [], "h1": []}
+    levels = {"session_high": 1.309, "session_low": 1.3009999, "prev_w1_low": 1.302}
+    for nearest, cascade in ((20, "AMORCE"), (3, "SATURATION")):
+        _, invalidation = flash.telegram_conditions(bars, 1.301, levels, 1, nearest, cascade, 1.299)
+        assert "au-dessous de 1.29900 (support VWAP jour)" in invalidation
+    assert "indisponible" in flash.structural_invalidation(bars, 1.301, levels, 1, None)
+
+
+def test_poids_volume_causal_jour_utc_hors_rollover():
+    now = NOW.replace(hour=23, minute=5)
+    day = int(now.replace(hour=0, minute=0).timestamp())
+    end = int(now.timestamp())
+    baseline = [bar(day + i * 300, "m5", close=1.3000, volume=10 + i % 2, spread=0)
+                for i in range(20)]
+    current = bar(end - 300, "m5", close=1.3015, volume=13, spread=15)
+    m5 = [bar(day - 300, "m5", close=1.8, volume=1000), *baseline,
+          bar(day + 21 * 3600, "m5", close=1.9, volume=2000),
+          bar(day + 23 * 3600 - 300, "m5", close=1.9, volume=2000),
+          current, bar(end, "m5", close=1.7, volume=3000)]
+    m1 = [
+        bar(day - 60, "m1", close=1.6, volume=2000),
+        bar(day, "m1", close=1.30016, volume=10),
+        bar(day + 60, "m1", close=1.30024, volume=14),
+        bar(day + 120, "m1", close=1.30031, volume=23),
+        bar(day + 21 * 3600, "m1", close=1.7, volume=2000),
+        bar(end, "m1", close=1.8, volume=2000),
+    ]
+    weight = flash.volume_weight({"m5": m5, "m1": m1}, now)
+    # Prix typique de la dernière M5 = 1.30100 après application de (H+L+C)/3.
+    expected_vwap = 1.3 + 0.001 * 13 / 223
+    expected_sigma = 0.001 * (210 * 13) ** 0.5 / 223
+    assert weight == pytest.approx((expected_vwap, expected_sigma, 1.3002, 5))
+    report, telegram = flash.volume_lines(weight)
+    assert f"±1σ {expected_vwap - expected_sigma:.5f}–{expected_vwap + expected_sigma:.5f}" in report
+    assert "POC 1.30020 · VolZ +5.0σ" in telegram
+
+
+def test_poids_volume_fenetre_incomplete_et_poc_ex_aequo():
+    m5 = [bar(STAMP - 300, "m5", volume=0)]
+    m1 = [bar(STAMP - 120, "m1", close=1.3011), bar(STAMP - 60, "m1", close=1.301)]
+    assert flash.volume_weight({"m5": m5, "m1": m1}, NOW) == (None, None, pytest.approx(1.301), None)
+    history = [bar(STAMP - i * 300, "m5", volume=50) for i in range(21, 0, -1)]
+    history[-1]["tick_volume"] = 100
+    assert flash.volume_weight({"m5": history, "m1": []}, NOW).vol_z is None
+
+
 def test_dry_run(cold_db, tmp_path, monkeypatch, capsys):
     out, drive = tmp_path / "out", tmp_path / "drive"
     drive.mkdir()
     monkeypatch.setattr(flash, "send_flash", lambda _: pytest.fail("Envoi pendant le dry-run"))
     assert flash.main(["--dry-run", "--send-telegram", "--out-dir", str(out), "--drive-dir", str(drive)]) == 0
     report, telegram = capsys.readouterr().out.split("\nAperçu Telegram\n")
-    assert len(report.rstrip().splitlines()) <= 35
-    assert len(telegram.splitlines()) == 8
+    assert len(report.rstrip().splitlines()) <= 36
+    assert len(telegram.splitlines()) == 9
     assert "OBSERVATION_ONLY" in report and "Paris" in report
     assert "Fraîcheur DB · retard M1 0.00 min" in report
     assert "M1  | 02/12 12:00 | 1.30100" in report
@@ -402,6 +463,7 @@ def test_telegram_opt_in_sans_fuite(cold_db, tmp_path, monkeypatch, capsys, capl
     calls = []
 
     def unavailable(request, *, timeout, context):
+        assert request.full_url.endswith('/sendMessage') and request.get_method() == 'POST'
         assert token in request.full_url and chat in request.data.decode()
         assert json.loads(request.data)["text"].startswith("🇬🇧🇺🇸 GBP/USD · 13:00 Paris")
         calls.append(timeout)
@@ -425,3 +487,80 @@ def test_telegram_sans_configuration(cold_db, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(notifier, "send_telegram", lambda *a, **k: pytest.fail("Envoi sans configuration"))
     assert flash.main(["--send-telegram", "--out-dir", str(tmp_path / "out")]) == 0
     assert capsys.readouterr().err == "Envoi Telegram indisponible.\n"
+
+
+@pytest.mark.parametrize(("utc", "refresh", "notify", "notice"), [
+    (NOW.replace(hour=7, minute=1), True, True, None),
+    (NOW.replace(hour=7, minute=16), True, False, None),
+    (NOW.replace(hour=7, minute=31), True, False, None),
+    (NOW.replace(hour=7, minute=46), True, False, None),
+    (NOW.replace(hour=19, minute=1), True, True, None),
+    (NOW.replace(hour=20, minute=1), True, False, None),
+    (NOW.replace(hour=15, minute=35), False, True, "Pré-alerte WMR Fix"),
+    (NOW.replace(hour=16, minute=6), False, True, "Levée WMR Fix"),
+    (NOW.replace(month=7, hour=14, minute=35), False, True, "Pré-alerte WMR Fix"),
+    (NOW.replace(month=7, hour=15, minute=6), False, True, "Levée WMR Fix"),
+    (NOW.replace(day=5, hour=7, minute=1), False, False, None),
+    (NOW.replace(day=6, hour=15, minute=35), False, False, None),
+])
+def test_creneaux_veille(utc, refresh, notify, notice):
+    assert flash.watch_slot(flash.news.paris_time(utc), 15) == (refresh, notify, notice)
+
+
+def test_watch_once(cold_db, tmp_path, monkeypatch, capsys):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.replace(minute=1).astimezone(tz)
+
+    monkeypatch.setattr(flash, "datetime", FixedClock)
+    calls = []
+
+    def unavailable(message):
+        calls.append(message)
+        return False
+
+    monkeypatch.setattr(flash, "send_flash", unavailable)
+    out, drive = tmp_path / "out", tmp_path / "new-drive"
+    assert flash.main(["--watch", "--once", "--interval-min", "15",
+                       "--out-dir", str(out), "--drive-dir", str(drive)]) == 0
+    assert len(calls) == 1 and len(calls[0].splitlines()) == 9
+    assert "13:01 Paris" in calls[0]
+    assert "Envoi Telegram indisponible." in capsys.readouterr().err
+    latest = out / flash.LATEST_NAME
+    assert "OBSERVATION_ONLY" in latest.read_text(encoding="utf-8")
+    assert latest.read_bytes() == (drive / flash.LATEST_NAME).read_bytes()
+    assert list(out.iterdir()) == [latest]
+
+
+def test_watch_reste_actif_apres_erreur_et_s_arrete(monkeypatch):
+    stamps = iter((NOW.replace(minute=1), NOW.replace(minute=1, second=2),
+                   NOW.replace(minute=1, second=59), NOW.replace(minute=1, second=59),
+                   NOW.replace(minute=16), NOW.replace(minute=16, second=2),
+                   NOW.replace(hour=15, minute=35), NOW.replace(hour=15, minute=35, second=1)))
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(stamps).astimezone(tz)
+
+    calls = []
+    sleeps = []
+
+    def run_cycle(_args, **kwargs):
+        calls.append(kwargs)
+        return 1
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 4:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(flash, "datetime", FixedClock)
+    monkeypatch.setattr(flash, "run_cycle", run_cycle)
+    monkeypatch.setattr(flash.time, "sleep", sleep)
+    assert flash.main(["--watch"]) == 0
+    assert calls == [{"refresh": True, "notify": True, "notice": None},
+                     {"refresh": True, "notify": False, "notice": None},
+                     {"refresh": False, "notify": True, "notice": "Pré-alerte WMR Fix"}]
+    assert sleeps == [58, 1, 58, 59]
