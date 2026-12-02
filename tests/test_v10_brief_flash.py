@@ -261,18 +261,16 @@ def test_telegram_mobile_et_fiche(tmp_path, monkeypatch):
     monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
     report, telegram = flash.build_report(mobile_bars(delay=6), NOW)
     lines = telegram.splitlines()
-    assert len(lines) == 10
-    assert lines[0] == "🇬🇧🇺🇸 GBP/USD · 13:00 Paris (12:00U) · 🔥 OVERLAP NY · ⚠️ DB FIGÉE (+6.00 min)"
-    assert lines[2] == "📊 H4 -20.0 ↘ | H1 +10.0 ↗ | M30 +25.0 ↗ (AMORCE · 2 boug.) | M15 +10.0"
-    assert lines[3] == "🧠 POURQUOI · Bloc EU uni · Panier sain · M5 Respire"
-    assert lines[4] == ("🧱 OÙ (1.30100 · Espace libre 10.0p) · Haut D1 1.30400 (+30.0p)"
-                        " | Bas D1/W1 1.30000 (-10.0p) | Jour 1.30000–1.30100")
-    assert "✅ SI M5 franchit 1.30100 et M1 tient" in lines[5]
-    assert "❌ SI M5 clôture au-dessous de 1.30067 (support VWAP jour)" in lines[6]
-    assert lines[7].endswith("⛔ Prochain veto : WMR FIX 16:45 Paris")
+    assert lines[0].startswith("🗺️ POINT DE SITUATION · GBP/USD · 13:00 Paris (12:00U)")
+    assert "⚡ CE QUI SE JOUE" in telegram and "📈 HISTOIRE DES COURBES" in telegram
+    assert "Bloc EU uni · Panier sain" in telegram
+    assert "Jour 1.30000–1.30100" in telegram
+    assert "✅ SI M5 franchit 1.30100 et M1 tient" in telegram
+    assert "❌ SI M5 clôture au-dessous de 1.30067 (support VWAP jour)" in telegram
+    assert "⛔ Prochain veto : WMR FIX 16:45 Paris" in telegram
     assert not any(term in telegram for term in ("KER", "dLogit", "vol_rel"))
     assert len(report.splitlines()) <= 40
-    assert "📊 VWAP 1.30067 (±0.0p) · POC 1.30100 · VolZ —" in lines[8]
+    assert "VWAP J 1.30067" in telegram and "POC 1.30100 · VolZ —" in telegram
     assert "Volume UTC · VWAP jour M5 hors rollover 1.30067 (±1σ 1.30067–1.30067) · POC M1 1.30100 · VolZ M5 —" in report
 
 
@@ -289,9 +287,13 @@ def test_telegram_sessions(tmp_path, monkeypatch, hour, minute, session, light, 
     now = NOW.replace(hour=hour, minute=minute)
     _, telegram = flash.build_report(mobile_bars(now, delay=6), now)
     header, posture, *_ = telegram.splitlines()
-    assert session in header
-    assert ("DB FIGÉE" in header) is (hour != 21)
-    assert posture.startswith(light) and motif in posture
+    if session.startswith("⛔"):
+        assert header.startswith("⛔ VETO") and session.split()[-1].replace("FIX", "FIX") in telegram
+        assert len(telegram.splitlines()) <= 4
+    else:
+        assert session in header
+        assert ("DB FIGÉE" in header) is (hour != 21)
+        assert posture.startswith(light) and motif in posture
 
 
 @pytest.mark.parametrize(("day", "delay", "flag"), [(2, 5, False), (2, 6, True), (5, 6, False), (6, 6, False)])
@@ -311,7 +313,7 @@ def test_telegram_effort_m5_sans_panier(tmp_path, monkeypatch, spread, volume, l
     bars = mobile_bars(spread=spread, volume=volume)
     bars["m5"][-1]["forces"]["jpy"] = 95
     _, telegram = flash.build_report(bars, NOW)
-    assert f"Panier sain · M5 {label}" in telegram.splitlines()[3]
+    assert "Panier sain" in telegram and f"M5 {label}" in telegram
 
 
 def test_telegram_news_et_heure_paris_ete(tmp_path, monkeypatch):
@@ -324,9 +326,8 @@ def test_telegram_news_et_heure_paris_ete(tmp_path, monkeypatch):
     _, telegram = flash.build_report(mobile_bars(now), now)
     lines = telegram.splitlines()
     assert "14:00 Paris (12:00U)" in lines[0]
-    assert lines[1] == "🔴 MAINS DANS LES POCHES — Annonce majeure GBP à ±5 min"
-    assert lines[7] == ("⏰ QUAND · Annonce à ±5 min GBP Statistique britannique à 14:05 Paris"
-                        " · ⛔ Prochain veto : WMR FIX 16:45 Paris")
+    assert lines[0].startswith("⛔ VETO")
+    assert "TIER1 GBP Statistique britannique" in telegram
     earlier = now - timedelta(seconds=1)
     _, telegram = flash.build_report(mobile_bars(earlier), earlier)
     assert "Annonce à ±5 min" not in telegram
@@ -357,7 +358,7 @@ def test_invalidation_structurelle_telegram(tmp_path, monkeypatch, m30, high, ph
     bars["h1"][-1].update(high=1.30120)
     _, telegram = flash.build_report(bars, NOW)
     assert "Jour 1.29900–1.30900" in telegram
-    assert phrase in telegram.splitlines()[6]
+    assert phrase in telegram
 
 
 def test_invalidation_ignore_seuil_egal_ou_du_mauvais_cote():
@@ -414,7 +415,7 @@ def test_dry_run(cold_db, tmp_path, monkeypatch, capsys):
     assert flash.main(["--dry-run", "--send-telegram", "--out-dir", str(out), "--drive-dir", str(drive)]) == 0
     report, telegram = capsys.readouterr().out.split("\nAperçu Telegram\n")
     assert len(report.rstrip().splitlines()) <= 38
-    assert len(telegram.splitlines()) == 10
+    assert telegram.startswith("🗺️ POINT DE SITUATION")
     assert "OBSERVATION_ONLY" in report and "Paris" in report
     assert "Fraîcheur DB · retard M1 0.00 min" in report
     assert "M1  | 02/12 12:00 | 1.30100" in report
@@ -465,7 +466,7 @@ def test_telegram_opt_in_sans_fuite(cold_db, tmp_path, monkeypatch, capsys, capl
     def unavailable(request, *, timeout, context):
         assert request.full_url.endswith('/sendMessage') and request.get_method() == 'POST'
         assert token in request.full_url and chat in request.data.decode()
-        assert json.loads(request.data)["text"].startswith("🇬🇧🇺🇸 GBP/USD · 13:00 Paris")
+        assert json.loads(request.data)["text"].startswith("🗺️ POINT DE SITUATION · GBP/USD · 13:00 Paris")
         calls.append(timeout)
         raise urllib.error.URLError(f"{token} {chat}")
 
@@ -524,7 +525,7 @@ def test_watch_once(cold_db, tmp_path, monkeypatch, capsys):
     out, drive = tmp_path / "out", tmp_path / "new-drive"
     assert flash.main(["--watch", "--once", "--interval-min", "15",
                        "--out-dir", str(out), "--drive-dir", str(drive)]) == 0
-    assert len(calls) == 1 and len(calls[0].splitlines()) == 10
+    assert len(calls) == 1 and calls[0].startswith("🗺️ POINT DE SITUATION")
     assert "13:01 Paris" in calls[0]
     assert "Envoi Telegram indisponible." in capsys.readouterr().err
     latest = out / flash.LATEST_NAME
@@ -612,5 +613,26 @@ def test_vwap_ldn_ny_reste_lisible_si_derniere_m5_ancienne(tmp_path, monkeypatch
     report, telegram = flash.build_report(bars, now)
     assert "VWAP_LDN 1.30100" in report
     assert "VWAP_NY 1.30100" in report
-    assert "VWAP_LDN 1.30100" in telegram
-    assert "VWAP_NY 1.30100" in telegram
+    assert "LDN 1.30100" in telegram
+    assert "NY 1.30100" in telegram
+
+
+def test_m30_neutre_sous_mur_garde_le_biais_vendeur(tmp_path, monkeypatch):
+    monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
+    bars = mobile_bars(m30=50, h4=30)
+    bars["w1"][-1]["low"] = 1.30107
+    _, telegram = flash.build_report(bars, NOW)
+    assert "fond vendeur" in telegram
+    assert "biais vendeur invalidé" in telegram
+    assert "au-dessus de 1.30107" in telegram
+
+
+def test_news_passee_hors_echo_absente_du_mobile(tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger.json"
+    monkeypatch.setattr(flash.news, "LEDGER_PATH", ledger)
+    ledger.write_text('[{"event_utc":"2026-12-02T08:00:00Z","title":"Morning",'
+                      '"currency":"GBP","impact":"High"}]', encoding="utf-8")
+    evening = NOW.replace(hour=18)
+    _, telegram = flash.build_report(mobile_bars(evening), evening)
+    assert "Morning" not in telegram
+    assert telegram.count("VolZ") == 1

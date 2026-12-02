@@ -337,15 +337,15 @@ def test_watch_opt_in_sur_copie_froide_journal_et_telegram(tmp_path, monkeypatch
         stream.write(b'{tronque\n\xff\n{}\n')
     assert flash.main(args + ["--enable-balises"]) == 0  # Reprise sans doublon.
     assert capsys.readouterr().err.count("ligne ignorée") == 3
-    assert len(sent) == 1 and len(sent[0].splitlines()) <= 5 and "OBSERVATION_ONLY" in sent[0]
+    assert len(sent) == 1 and len(sent[0].splitlines()) <= 6 and sent[0].startswith("⚡ FLASH M5")
     assert (tmp_path / "radar_balises.lock").exists()
     assert not flash.EXPORT_DIR.exists()
     assert record["at_utc"] == NOON.isoformat()
     assert record["details"]["BASCULE_DUO"]["gbp_usd_jpy"]
     assert record["sg_v0"] == {}  # Pas de calcul avec un historique incomplet.
     assert record["observe_only"]
-    assert "VWAP_LDN 1.30000" in radar.telegram(dict(record, vwap_ldn=1.3)).splitlines()[-2]
-    assert "VWAP_NY 1.30100" in radar.telegram(dict(record, vwap_ldn=1.3, vwap_ny=1.301)).splitlines()[-2]
+    assert "VWAP_LDN 1.30000" in radar.telegram(dict(record, vwap_ldn=1.3))
+    assert "VWAP_NY 1.30100" in radar.telegram(dict(record, vwap_ldn=1.3, vwap_ny=1.301))
 
     monkeypatch.setattr(cockpit, "COLD_DB", source)
     replay_dir = tmp_path / "replay"
@@ -525,3 +525,101 @@ def test_priorite_m15_sur_m30_a_quota_presque_epuise(monkeypatch):
     assert len(result) == 1
     assert result[0]["tf"] == "M15"
     assert result[0]["types"] == ["INCURVATION", "COALITION"]
+
+
+@pytest.mark.parametrize("g,u,label", [
+    ((50, 53, 56), (50, 47, 44), "ciseau"),
+    ((50, 53, 56), (40, 43, 46), "parallèle"),
+    ((60, 58, 56), (40, 42, 44), "pincement"),
+    ((68, 72, 69), (40, 40, 40), "pliure"),
+    ((45, 47, 55), (55, 53, 45), "croisé 0b"),
+])
+def test_courbes_geometrie_strictement_intra_tf(g, u, label):
+    series = [bar("m15", STAMP + i * 900, gbp=g[i], usd=u[i], eur=85)
+              for i in range(3)]
+    line = radar.curve_line("m15", series)
+    assert label in line and "E " not in line
+    assert "→" in line and "G-U" not in line
+
+
+def test_courbes_approche_extreme_w1_et_frontiere_epps():
+    approach = [bar("m5", STAMP + i * 300, gbp=g, usd=45, eur=90)
+                for i, g in enumerate((60, 63, 67))]
+    assert "🔸" in radar.curve_line("m5", approach)
+    approach[-1]["forces"]["gbp"] = 72
+    assert "⚡" in radar.curve_line("m5", approach)
+    assert "E " not in radar.curve_line("m5", approach)
+    assert "E " not in radar.curve_line("m1", approach)
+    warm = [dict(approach[-1], warmup_ok_observation=0, forces_observation={"gbp": 99, "usd": 1})]
+    assert radar.curve_line("w1", warm) == "W1  ⚠️ chauffe (<600) · hors lecture"
+
+
+def test_quatre_modeles_routage_sans_volz_double(tmp_path, monkeypatch):
+    monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
+    point = flash.build_report(flash_bars := {tf: [] for tf in ("w1", *flash.TFS)}, NOON)[1]
+    assert point.startswith("🗺️ POINT DE SITUATION") and point.count("VolZ") == 1
+    base = {"at_utc": NOON.isoformat(), "tf": "M15", "types": ["COALITION"],
+            "details": {"COALITION": {"USD": True}}, "price": 1.301,
+            "curves_by_tf": {}, "armed_until_utc": None, "hygiene_tags": [],
+            "regime": None, "volz": None, "sir_rel": None}
+    structural = radar.telegram(base)
+    assert structural.startswith("🎯 ALERTE RADAR") and "📈 COURBES CLÉS" in structural
+    micro = radar.telegram(dict(base, tf="M5", types=["BASCULE_DUO"], details={"BASCULE_DUO": {}}))
+    assert micro.startswith("⚡ FLASH M5") and 5 <= len(micro.splitlines()) <= 6
+    assert micro.count("VolZ") == 1 and "G/U/E" not in micro
+    veto = radar.telegram(dict(base, tf="H1", types=["GLU_H1"],
+                               details={"GLU_H1": {"active": True}}))
+    assert veto.startswith("⛔ VETO") and len(veto.splitlines()) <= 4
+
+
+def test_reperes_extremes_attaches_a_la_bonne_devise():
+    def line(g, u):
+        return radar.curve_line("m30", [bar("m30", STAMP + i * 1800, gbp=g[i], usd=u[i])
+                                        for i in range(3)])
+    assert "G 65→69→71↗⚡ · U 45→45→44↘" in line((65, 69, 71), (45, 45, 44))
+    assert "G 50→50→49↘ · U 65→68→71↗⚡" in line((50, 50, 49), (65, 68, 71))
+    assert "G 60→63→67↗🔸 · U 45→44→43↘" in line((60, 63, 67), (45, 44, 43))
+    assert "G 45→44→43↘ · U 40→37→34↘🔸" in line((45, 44, 43), (40, 37, 34))
+
+
+def test_fleches_suivent_les_valeurs_affichees_et_d1_partiel():
+    series = [bar("h4", STAMP + i * 14400, gbp=g, usd=u)
+              for i, (g, u) in enumerate(((39, 62), (38, 63), (40, 64)))]
+    assert "G 39→38→40↗ · U 62→63→64↗" in radar.curve_line("h4", series)
+    series[-1]["forces"].update(gbp=38.2, usd=63.3)
+    assert "G 39→38→38→ · U 62→63→63→" in radar.curve_line("h4", series)
+    daily = [bar("d1", STAMP + i * 86400, gbp=g, usd=u) for i, (g, u) in
+             enumerate(((50, 50), (34, 66), (33, 66)))]
+    daily[0]["forces"] = {}
+    assert "D1 🔴 -33 · G 34→33↘🔸 · U 66→66→🔸" in radar.curve_line("d1", daily)
+    assert "D1 🔴 -33 · G 33🔸 · U 66🔸" in radar.curve_line("d1", daily[-1:])
+
+
+def test_tension_armement_et_flash_direction_alignement():
+    base = {"at_utc": NOON.isoformat(), "tf": "M15", "types": ["COALITION"],
+            "details": {"COALITION": {}}, "price": 1.301, "curves_by_tf": {},
+            "armed_until_utc": (NOON + timedelta(minutes=35)).isoformat(),
+            "armed_side": -1, "hygiene_tags": [], "regime": None, "volz": None,
+            "sir_rel": None, "context_gaps": {"H4": -24, "H1": 16, "M30": 29}}
+    structural = radar.telegram(base)
+    assert "H4 🔴 -24 vs H1 🟢 +16 vs M30 🟢 +29" in structural
+    assert "surveillance vendeuse jusqu'à 13:35 Paris" in structural
+    micro = dict(base, tf="M5", types=["BASCULE_DUO"],
+                 details={"BASCULE_DUO": {}}, curves_by_tf={"M5": [
+                     {"gbp": 54, "usd": 44}, {"gbp": 50, "usd": 48}, {"gbp": 47, "usd": 53}]},
+                 forces_by_tf={"M15": {"gbp": 40, "usd": 60}})
+    flash_text = radar.telegram(micro)
+    assert "BASCULE DUO VENDEUSE · alignée H4/M15" in flash_text
+    assert "G 54→50→47↘ · U 44→48→53↗" in flash_text
+    micro["tf"] = "M1"
+    micro["types"] = ["CROISEMENT"]
+    micro["details"] = {"CROISEMENT": {}}
+    micro["curves_by_tf"]["M1"] = micro["curves_by_tf"]["M5"]
+    micro["m1_relation"] = "ALIGNE"
+    assert "CROISEMENT VENDEUR · M1 ALIGNE" in radar.telegram(micro)
+
+
+def test_fermeture_duo_en_sens_oppose_qui_se_rapproche_est_pincement():
+    series = [bar("m5", STAMP + i * 300, gbp=g, usd=u)
+              for i, (g, u) in enumerate(((54, 22), (50, 30), (47, 37)))]
+    assert radar.curve_line("m5", series).endswith("pincement")

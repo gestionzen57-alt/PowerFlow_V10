@@ -129,6 +129,18 @@ def extreme_age(bars, tf):
     return age
 
 
+def crossing_age(bars, tf):
+    """Âge du dernier croisement GBP/USD, compté sur le TF propre."""
+    for index in range(len(bars) - 1, 0, -1):
+        if not contiguous(bars[index - 1], bars[index], tf):
+            break
+        before = diff(bars[index - 1].get("forces", {}), "gbp", "usd")
+        after = diff(bars[index].get("forces", {}), "gbp", "usd")
+        if before is not None and after is not None and sign(before) != sign(after):
+            return len(bars) - 1 - index
+    return None
+
+
 def cascade_status(m30, h4):
     m30_gap = diff(m30, "gbp", "usd")
     h4_gap = diff(h4, "gbp", "usd")
@@ -491,12 +503,9 @@ def build_report(bars, now):
                      " ".join(f"{key.upper()} {fmt(raw.get(key), '.1f')}" for key in ("gbp", "usd", "eur")))
     if tag_text:
         lines.append(tag_text)
-    mobile_volume += f" · {anchors}" + (f" · {tag_text}" if tag_text else "")
-    if market["regime"] == "VIDE_DE_CARNET":
-        mobile_volume += f" · VIDE_DE_CARNET · SIR_rel {market['sir_rel']:.2f} · VolZ {market['volz']:.2f}"
     telegram = build_telegram(bars, now, mobile_session, db_alert, latest, changes,
                               cascade, ages[0], basket_available, ghosts, effort, calendar,
-                              weight.vwap, mobile_volume)
+                              weight.vwap, mobile_volume, weight=weight, vwaps=vwaps, market=market)
     return "\n".join(lines) + "\n", telegram
 
 
@@ -567,7 +576,8 @@ def telegram_conditions(bars, price, levels, direction, nearest, cascade, vwap):
         side = "dessus" if pivot <= price else "dessous"
         inverse = "dessous" if side == "dessus" else "dessus"
         if direction and (pivot - price) * direction < 0:
-            invalidation = f"❌ SI M5 clôture au-{inverse} de {pivot:.5f} (mur HTF) ➡️ biais invalidé"
+            bias = "haussier" if direction > 0 else "vendeur"
+            invalidation = f"❌ SI M5 clôture au-{inverse} de {pivot:.5f} (mur HTF) ➡️ biais {bias} invalidé"
         return (f"✅ SI M5 rejette {pivot:.5f} et M1 tient au-{side} ➡️ rejet confirmé",
                 invalidation or f"❌ SI M5 clôture au-{inverse} de {pivot:.5f} ➡️ mur franchi")
     if direction == 0:
@@ -593,7 +603,7 @@ def telegram_when(now, calendar):
     today = sorted(event for event in events if news.paris_time(event[0]).date() == paris.date())
     relevant = alerts[0] if alerts else None
     if relevant is None and today:
-        relevant = next((event for event in today if event[0] >= now), today[-1])
+        relevant = next((event for event in today if event[0] >= now), None)
     if relevant:
         stamp, _, currency, title = relevant
         title = title if len(title) <= 36 else title[:35].rstrip() + "…"
@@ -608,7 +618,8 @@ def telegram_when(now, calendar):
 
 
 def build_telegram(bars, now, session, db_alert, latest, changes,
-                   cascade, age, basket_available, ghosts, effort, calendar, vwap, mobile_volume):
+                   cascade, age, basket_available, ghosts, effort, calendar, vwap, mobile_volume,
+                   *, weight=None, vwaps=None, market=None):
     m1, levels = price_levels(bars, now, "m1")
     price = m1.get("close")
     nearest = levels.get("dist_mur_min_pips")
@@ -620,29 +631,21 @@ def build_telegram(bars, now, session, db_alert, latest, changes,
         "NORMAL": "Respire",
     }.get(regime, "indisponible")
     gaps = {tf: diff(latest[tf], "gbp", "usd") for tf in TFS}
-    direction = sign(gaps["m30"] or 0)
+    direction = sign(gaps["m30"] or gaps["h4"] or gaps["h1"] or 0)
     opposed = "/".join(tf.upper() for tf in ("m5", "m1") if (gaps[tf] or 0) * direction < 0)
     cascade = cascade.split(" (", 1)[0]
     ghosts = tuple(dict.fromkeys(ghosts))
     _, _, alerts, veto, _ = calendar
-    header = f"🇬🇧🇺🇸 GBP/USD · {news.paris_time(now):%H:%M} Paris ({now:%H:%M}U) · {session}"
+    header = f"🗺️ POINT DE SITUATION · GBP/USD · {news.paris_time(now):%H:%M} Paris ({now:%H:%M}U) · {session}"
     if db_alert:
         age_m1 = (now.timestamp() - m1["bar_end_ts"]) / 60
         header += f" · ⚠️ DB FIGÉE (+{age_m1:.2f} min)"
     light = telegram_light(session, veto, alerts, gaps["h1"], ghosts, cascade, nearest, volume, opposed)
-    floors = []
-    for tf in TELEGRAM_GAP_TFS:
-        delta = diff(changes[tf], "gbp", "usd")
-        arrow = {1: " ↗", -1: " ↘"}.get(sign(delta or 0), "") if tf != "m15" else ""
-        label = f"{tf.upper()} {fmt(gaps[tf], '+.1f')}{arrow}"
-        if tf == "m30":
-            label += f" ({cascade}{f' · {age} boug.' if age else ''})"
-        floors.append(label)
     eu = {"Bloc uni": "Bloc EU uni", "Fracture": "Fracture EUR-GBP",
           "Neutre": "Bloc EU neutre", "indisponible": "Bloc EU indisponible"}[coalition(latest["h1"])]
     basket = (f"⚠️ Force fantôme {', '.join(ghosts)}" if ghosts
               else "Panier sain" if basket_available else "Panier indisponible")
-    why = f"🧠 POURQUOI · {eu} · {basket} · M5 {m5_label}"
+    bias = "fond haussier" if direction > 0 else "fond vendeur" if direction < 0 else "neutre"
 
     clearance = "Espace inconnu"
     if nearest is not None:
@@ -656,26 +659,63 @@ def build_telegram(bars, now, session, db_alert, latest, changes,
 
     lows = [levels[key] for key in ("prev_d1_low", "prev_w1_low") if key in levels]
     low = min(lows, key=lambda value: abs(value - price), default=None)
-    where = (f"🧱 OÙ ({fmt(price, '.5f')} · {clearance}) · Haut D1 {level_label(levels.get('prev_d1_high'))}"
-             f" | Bas D1/W1 {level_label(low)}"
-             f" | Jour {fmt(levels.get('session_low'), '.5f')}–{fmt(levels.get('session_high'), '.5f')}")
-    raw_w1 = last(bars["w1"]).get("forces_observation", last(bars["w1"]).get("forces", {}))
-    horizon = "🔬 Forces Pures W1→M1 · " + " | ".join(
-        f"{tf.upper()} G/U/E {fmt(raw_w1.get('gbp') if tf == 'w1' else latest[tf].get('gbp'), '.1f')}/"
-        f"{fmt(raw_w1.get('usd') if tf == 'w1' else latest[tf].get('usd'), '.1f')}/"
-        f"{fmt(raw_w1.get('eur') if tf == 'w1' else latest[tf].get('eur'), '.1f')}"
-        for tf in ("w1", *TFS))
-    tags = radar_rules.cycle_d1(bars["d1"])
-    diagnostic = radar_rules.parallel_diagnostic(bars["m15"])
-    if diagnostic:
-        tags.append(diagnostic)
-    if last(bars["w1"]):
-        tags.insert(0, "W1_WARMUP_LT_600" if last(bars["w1"]).get("warmup_ok_observation") == 0
-                    else "W1_OBSERVATION")
-    horizon += " · " + ("/".join(tags) if tags else "observation seule")
-    return "\n".join((header, light, "📊 " + " | ".join(floors), why, where,
-                      *telegram_conditions(bars, price, levels, direction, nearest, cascade, vwap),
-                      telegram_when(now, calendar), mobile_volume, horizon))
+    where = (f"🧱 OÙ · Prix {fmt(price, '.5f')} · Mur {clearance}\n"
+             f"D1 haut {level_label(levels.get('prev_d1_high'))} · Opp. {level_label(low)}\n"
+             f"Jour {fmt(levels.get('session_low'), '.5f')}–{fmt(levels.get('session_high'), '.5f')}")
+    if veto:
+        end = news.paris_time(news.parse_event_time(veto["window_end_utc"]))
+        return (f"⛔ VETO · GBP/USD · {news.paris_time(now):%H:%M} Paris ({now:%H:%M}U)\n"
+                f"Raison : {veto['title'].replace('_', ' ')}\n"
+                f"Fin {end:%H:%M} Paris · prochaine observation propre\n"
+                "Aucune balise directionnelle")
+    echoes = news.hygiene_tags(now, [item[0] for item in calendar[1]]).get("ECHO_TIER1", [])
+    if alerts or echoes:
+        reason = (f"TIER1 {alerts[0][2]} {alerts[0][3]}" if alerts else
+                  f"ECHO_TIER1 ({echoes[0]:.0f} min)")
+        end = (alerts[0][0] if alerts else now - timedelta(minutes=echoes[0])) + timedelta(minutes=60)
+        return (f"⛔ VETO · GBP/USD · {news.paris_time(now):%H:%M} Paris ({now:%H:%M}U)\n"
+                f"Raison : {reason}\n"
+                f"Fin {news.paris_time(end):%H:%M} Paris · prochaine observation propre\n"
+                "Aucune balise directionnelle")
+    lines = [header, f"{light} · {bias}", "⚡ CE QUI SE JOUE :"]
+    if nearest is not None and nearest < CLEARANCE_PIPS:
+        wall = min((value for key, value in levels.items() if key.startswith('prev_')),
+                   key=lambda value: abs(value - price), default=None)
+        if wall is not None:
+            lines.append(f"• Mur collé : {level_label(wall)} → guetter absorption / rejet M5-M1")
+    crosses = []
+    for tf in ("m30", "m15"):
+        crossed = crossing_age(bars[tf], tf)
+        crosses.append(f"{tf.upper()} {crossed}b ({'neuf' if crossed <= 2 else 'installé'})"
+                       if crossed is not None else f"{tf.upper()} installé")
+    lines.append(f"• Croisements : {' / '.join(crosses)} · {cascade}")
+    zones = []
+    for tf in ("m30", "m15"):
+        force = latest[tf]
+        values = (force.get('gbp', 50), force.get('usd', 50))
+        if any(value > 70 or value < 30 for value in values):
+            zones.append(f"⚡ {tf.upper()} extrême")
+        elif any(65 <= value <= 70 or 30 <= value <= 35 for value in values):
+            zones.append(f"🔸 {tf.upper()} approche")
+        else:
+            zones.append(f"{tf.upper()} marge")
+    lines.append(f"• {' · '.join(zones)} · M5 {m5_label}")
+    lines.append(f"• {eu} · {basket}")
+    lines.append("📈 HISTOIRE DES COURBES (3 clôtures · IDENTITÉ TF)")
+    lines.extend(radar_rules.curve_line(tf, bars[tf]) for tf in ("w1", *TFS))
+    yes, no = telegram_conditions(bars, price, levels, direction, nearest, cascade, vwap)
+    if direction:
+        no = no.replace("biais invalidé", f"biais {'haussier' if direction > 0 else 'vendeur'} invalidé")
+    lines.extend((where, yes, no))
+    if weight is not None:
+        vwaps = vwaps or {}
+        z = UNAVAILABLE if weight.vol_z is None else f"{weight.vol_z:+.1f}σ"
+        lines.append(f"📊 VWAP J {fmt(weight.vwap, '.5f')} | LDN {fmt(vwaps.get('vwap_ldn'), '.5f')} | NY {fmt(vwaps.get('vwap_ny'), '.5f')}\n"
+                     f"POC {fmt(weight.poc, '.5f')} · VolZ {z}")
+    else:
+        lines.append(mobile_volume)
+    lines.append(telegram_when(now, calendar))
+    return "\n".join(lines)
 
 
 def atomic_write(path, content):

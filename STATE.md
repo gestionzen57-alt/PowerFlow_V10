@@ -1,3 +1,7 @@
+## 2026-12-02 — Release Lot 2A · Telegram 4 Modèles & Courbes Forces Pures
+
+Brief Flash et Radar diffusent quatre modèles Telegram : Point de situation, Alerte structurelle, Flash microscope et Veto. Les trajectoires présentent trois clôtures en IDENTITÉ TF, avec marqueurs individuels 🔸/⚡. Filtre des news passées et correctif ❌ SI quand M30 est neutre sous un mur. Suite ciblée : **460/460 tests verts**. Les quatre SHA-256 R9/R10 sont inchangés et les PID live 27180, 13344 et 29728 sont restés intouchés.
+
 # STATE.md — PowerFlow V10 État Système (2026-11-30)
 
 ## 2026-12-02 — Release Radar Forces Pures

@@ -328,6 +328,47 @@ def horizon_readings(cut):
     return readings
 
 
+def curve_line(tf, series):
+    """Trois clôtures du seul TF demandé ; aucune valeur panier sur M5/M1."""
+    tf = tf.upper()
+    if tf == "W1" and series and series[-1].get("warmup_ok_observation") == 0:
+        return "W1  ⚠️ chauffe (<600) · hors lecture"
+    points = [bar.get("forces_observation", bar.get("forces", {})) for bar in series[-3:]]
+    points = [p for p in points if all(isinstance(p.get(c), (int, float)) for c in DUO)]
+    if not points or (len(points) < 3 and tf != "D1"):
+        return f"{tf}  — · 3 clôtures indisponibles"
+    g = [p["gbp"] for p in points]
+    u = [p["usd"] for p in points]
+    gap = g[-1] - u[-1]
+    previous = g[-2] - u[-2] if len(g) >= 2 else gap
+    slope_g = sign(round(g[-1]) - round(g[-2])) if len(g) >= 2 else 0
+    slope_u = sign(round(u[-1]) - round(u[-2])) if len(u) >= 2 else 0
+    arrow = {1: "↗", -1: "↘", 0: "→"}
+    def mark(value):
+        return "⚡" if value > 70 or value < 30 else (
+            "🔸" if 65 <= value <= 70 or 30 <= value <= 35 else "")
+    if len(g) < 2:
+        label = "1 clôture disponible"
+    elif sign(previous) != sign(gap) and previous and gap:
+        label = "croisé 0b"
+    elif slope_g and slope_u and slope_g != slope_u and abs(gap) < abs(previous) - 2:
+        label = "pincement"
+    elif (g[-2] >= 70 and slope_g < 0) or (g[-2] <= 30 and slope_g > 0) or (
+            u[-2] >= 70 and slope_u < 0) or (u[-2] <= 30 and slope_u > 0):
+        label = "pliure"
+    elif slope_g and slope_u and slope_g != slope_u:
+        label = "ciseau"
+    elif slope_g and slope_g == slope_u:
+        label = "parallèle"
+    else:
+        label = "respire"
+    badge = "🟢" if gap > 0 else "🔴" if gap < 0 else "⚪"
+    def path(values):
+        return "→".join(str(round(value)) for value in values)
+    return (f"{tf} {badge} {gap:+.0f} · G {path(g)}{arrow[slope_g] if len(g) >= 2 else ''}{mark(g[-1])} · "
+            f"U {path(u)}{arrow[slope_u] if len(u) >= 2 else ''}{mark(u[-1])} · {label}")
+
+
 def cross_side(bars, tf, right):
     """Le dernier signe non nul traverse la ligne, égalité comprise."""
     current = bars[-1]
@@ -695,6 +736,8 @@ class Radar:
             "price": bar["close"],
             "context_gaps": context,
             "forces_by_tf": forces_by_tf,
+            "curves_by_tf": {key.upper(): [item.get("forces_observation", item.get("forces", {}))
+                                         for item in cut[key][-3:]] for key in CONTEXT_TFS},
             "horizon_readings": horizon_readings(cut),
             "context_tags": context_tags,
             "w1_warmup": "W1_WARMUP_LT_600" if cut["w1"] and cut["w1"][-1].get("warmup_ok_observation") == 0 else None,
@@ -709,52 +752,114 @@ class Radar:
 
 
 def telegram(record):
-    labels = {"GLU_H1": "Glu GBP/USD", "EXTREME_M30": "Transition d’extrême",
-              "PLIURE_M30": "Pliure d’extrême", "INCURVATION": "Incurvation miroir",
-              "COALITION": "Coalition", "PINCEMENT_REPULSION": "Pincement / répulsion",
-              "BASCULE_DUO": "Croisement GBP/USD", "ESCALIER_M5": "Escalier M5",
-              "DOUBLE_BOSSE_DEGRESSIVE": "Double bosse dégressive",
-              "CROISEMENT": "Croisement GBP/USD", "REPULSION": "Répulsion GBP/USD",
-              "VELOCITE": "Pic de vélocité"}
-    local = news.paris_time(datetime.fromisoformat(record["at_utc"]))
+    labels = {"GLU_H1": "GLU H1", "EXTREME_M30": "EXTRÊME M30",
+              "PLIURE_M30": "PLIURE M30", "INCURVATION": "INCURVATION",
+              "COALITION": "COALITION", "PINCEMENT_REPULSION": "PINCEMENT/RÉPULSION",
+              "BASCULE_DUO": "BASCULE DUO", "CROISEMENT": "CROISEMENT",
+              "REPULSION": "RÉPULSION", "VELOCITE": "VÉLOCITÉ"}
+    at = datetime.fromisoformat(record["at_utc"])
+    local = news.paris_time(at)
+    tf = record["tf"]
     details = record["details"]
-    title = " · ".join(labels[kind] for kind in record["types"])
-    if details.get("BASCULE_DUO", {}).get("gbp_usd_jpy"):
-        title += " + JPY"
-    hygiene = {tag: record.get("echo_tier1_age_minutes", []) if tag == "ECHO_TIER1" else True
-               for tag in record["hygiene_tags"]}
-    tags = "".join(f" [{tag}]" for tag in news.format_hygiene_tags(hygiene))
-    lines = [f"🔔 BALISE {record['tf']} · {local:%H:%M} Paris · {title}{tags}"]
-    facts = ["sum8_warn"] if record.get("sum8_warn") else []
-    for item in details.get("INCURVATION", []):
-        facts.append(" / ".join(f"{key.upper()} {pair[0]:.1f}→{pair[1]:.1f}"
-                                for key, pair in item["changes"].items()))
-    if details.get("COALITION"):
-        facts.extend(f"{key} (SCI {record['sci'][key]:.0%}, SDR {record['sdr'][key]:.1f})"
-                     for key in details["COALITION"])
-    facts.extend(record.get("warning_tags", []))
-    if record.get("m1_relation"):
-        facts.append("M1 " + record["m1_relation"])
-    if exits := details.get("BASCULE_DUO", {}).get("sorties_extreme"):
-        facts.append(f"Sortie d’extrême {' / '.join(exits)}")
-    if record["regime"] == "VIDE_DE_CARNET":
-        facts.append(record["regime"])
-    if record["ldr"] is not None:
-        facts.append(f"LDR {record['ldr']:+.2f}")
-    if record["sir_rel"] is not None:
-        facts.append(f"SIR relatif {record['sir_rel']:.2f}")
-    if facts:
-        lines.append(" · ".join(facts))
-    gaps = " | ".join(f"{key} {value:+.1f}" for key, value in record["context_gaps"].items() if value is not None)
-    levels = [gaps, f"Prix {record['price']:.5f}"]
-    for key in ("vwap_ny", "vwap_ldn"):
-        if (level := record.get(key)) is not None:
-            levels.append(f"{key.upper()} {level:.5f}")
-            break
-    lines.append("🧭 " + " · ".join(filter(None, levels)))
-    until = record["armed_until_utc"]
+    title = " + ".join(labels.get(kind, kind) for kind in record["types"])
+    if "GLU_H1" in details and not details["GLU_H1"].get("active"):
+        title = title.replace("GLU H1", "SORTIE GLU H1")
+    if details.get("INCURVATION"):
+        turn = details["INCURVATION"][0]
+        title += " (" + " vs ".join(
+            f"{key.upper()} {pair[0]:.0f}→{pair[1]:.0f}"
+            for key, pair in turn["changes"].items()) + ")"
+    if details.get("GLU_H1", {}).get("active"):
+        return (f"⛔ VETO · GBP/USD · {local:%H:%M} Paris ({at:%H:%M}U)\n"
+                "Raison : entrée GLU H1 · duo comprimé\n"
+                "Fin : sortie GLU H1 · prochaine observation propre")
+    curves = record.get("curves_by_tf", {})
+    def curve(name):
+        values = curves.get(name, [])
+        if not values:
+            return f"{name} — · 3 clôtures indisponibles"
+        return curve_line(name, [{"forces": valueset} for valueset in values])
+    nearby = next(((key.upper(), record[key]) for key in ("vwap_ny", "vwap_ldn", "poc")
+                   if record.get(key) is not None), None)
+    where = f"🧱 Prix {record['price']:.5f}"
+    if nearby:
+        where += f" · {nearby[0]} {nearby[1]:.5f} ({(nearby[1] - record['price']) / 0.0001:+.1f}p)"
+    until = record.get("armed_until_utc")
     wake = news.paris_time(datetime.fromisoformat(until)) if until else None
-    lines.append((f"👀 Éveil M1 jusqu’à {wake:%H:%M} Paris · " if wake else "") + record["mode"])
+    hygiene = {tag: record.get("echo_tier1_age_minutes", []) if tag == "ECHO_TIER1" else True
+               for tag in record.get("hygiene_tags", [])}
+    tags = " · ".join(news.format_hygiene_tags(hygiene))
+    context_gaps = record.get("context_gaps") or {}
+    def side(value):
+        return sign(value) if isinstance(value, (int, float)) else 0
+    def badge(value):
+        return {1: "🟢", -1: "🔴", 0: "⚪"}[side(value)]
+    armed_side = record.get("armed_side")
+    if tf in {"M5", "M1"}:
+        own = curves.get(tf, [])
+        pair = [p for p in own[-3:] if all(key in p for key in DUO)]
+        def slope(currency):
+            if len(pair) < 2:
+                return "→"
+            return {1: "↗", -1: "↘", 0: "→"}[
+                sign(round(pair[-1][currency]) - round(pair[-2][currency]))]
+        path = ("G " + "→".join(f"{p['gbp']:.0f}" for p in pair) + slope("gbp") + " · U " +
+                "→".join(f"{p['usd']:.0f}" for p in pair) + slope("usd")) if pair else "G/U indisponibles"
+        gaps = [p["gbp"] - p["usd"] for p in pair]
+        spread = f"{gaps[-2]:+.0f}→{gaps[-1]:+.0f}" if len(gaps) >= 2 else "—"
+        event_side = side(gaps[-1]) if gaps else side(armed_side)
+        if event_side:
+            feminine = record["types"][0] in {"BASCULE_DUO", "VELOCITE"}
+            title += " " + ("HAUSSIÈRE" if feminine else "HAUSSIER") if event_side > 0 else (
+                " VENDEUSE" if feminine else " VENDEUR")
+        if tf == "M1" and record.get("m1_relation"):
+            relation = "M1 " + record["m1_relation"]
+        else:
+            m15 = (record.get("forces_by_tf") or {}).get("M15", {})
+            m15_gap = m15.get("gbp", 0) - m15.get("usd", 0) if all(k in m15 for k in DUO) else None
+            h4_side, m15_side = side(context_gaps.get("H4")), side(m15_gap)
+            relation = ("alignée H4/M15" if event_side and h4_side == m15_side == event_side else
+                        "H4/M15 divergents" if h4_side and m15_side and h4_side != m15_side else
+                        "contre H4/M15" if event_side and h4_side == m15_side == -event_side else
+                        "H4/M15 à confirmer")
+        lines = [f"⚡ FLASH {tf} · GBP/USD · {local:%H:%M} Paris ({at:%H:%M}U)",
+                 f"🔔 {title} · {relation}",
+                 f"📈 {tf} : {path} | G-U {spread} | vél. G/U "
+                 f"{record.get('sg_v0', {}).get('gbp', 0):+.1f}/{record.get('sg_v0', {}).get('usd', 0):+.1f}",
+                 where,
+                 f"📊 Effort : {record.get('regime') or '—'} · VolZ "
+                 f"{record['volz']:+.1f}σ · SIR {record['sir_rel']:.2f}" if record.get("volz") is not None and record.get("sir_rel") is not None
+                 else f"📊 Effort : {record.get('regime') or '—'} · VolZ — · SIR —"]
+        if wake:
+            lines.append(f"👁️ Fenêtre ouverte jusqu'à {wake:%H:%M} Paris")
+        return "\n".join(lines)
+    tension = " vs ".join(
+        f"{name} {badge(context_gaps.get(name))} {context_gaps[name]:+.0f}"
+        for name in ("H4", "H1", "M30") if context_gaps.get(name) is not None)
+    if not tension:
+        tension = "Contexte H4/H1/M30 indisponible"
+    armed = ("surveillance haussière" if armed_side == 1 else
+             "surveillance vendeuse" if armed_side == -1 else "surveillance neutre")
+    lines = [f"🎯 ALERTE RADAR · GBP/USD · {local:%H:%M} Paris ({at:%H:%M}U) · {tf}",
+             f"🔔 DÉCLENCHEUR : {title}", "🧭 CE QUI SE JOUE :",
+             f"• {tension}",
+             f"• {armed}" + (f" jusqu'à {wake:%H:%M} Paris" if wake else "")
+             + " · guetter M5/M1",
+             "📈 COURBES CLÉS (IDENTITÉ TF)"]
+    for name in dict.fromkeys((tf, "H4", "M30") if details.get("INCURVATION") else (tf, "H4", "H1", "M30")):
+        lines.append(curve(name))
+    if details.get("INCURVATION"):
+        antagonist = details["INCURVATION"][0].get("antagonist", "jpy")
+        values = [point.get(antagonist) for point in curves.get(tf, [])[-3:]]
+        if len(values) == 3 and all(isinstance(value, (int, float)) for value in values):
+            direction = sign(values[-1] - values[-2])
+            lines.append(f"{tf} {antagonist.upper()} " + "→".join(f"{value:.0f}" for value in values)
+                         + {1: "↗", -1: "↘", 0: "→"}[direction])
+        else:
+            lines.append(f"{tf} {antagonist.upper()} —")
+    lines.append(where)
+    if tags:
+        lines.append(tags)
     return "\n".join(lines)
 
 
