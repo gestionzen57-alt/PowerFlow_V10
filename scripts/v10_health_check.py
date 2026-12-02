@@ -31,6 +31,17 @@ EA_SOURCE = "ea/V10_EA.mq4"
 EA_COMPILED = "ea/V10_EA.ex4"
 
 TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1"]
+# Minutes since the latest bar's opening time: green limit, then red limit.
+FRESHNESS_LIMITS_MIN = {
+    "M1": (10, 60),
+    "M5": (15, 60),
+    "M15": (30, 90),
+    "M30": (60, 120),
+    "H1": (120, 180),
+    "H4": (480, 720),
+    "D1": (5760, 7200),  # Allow the normal weekend gap.
+    "W1": (20160, 30240),
+}
 SYMBOL = "GBPUSD"
 
 
@@ -160,9 +171,10 @@ def _check_db_snapshot(db_path: str, db_name: str) -> tuple[bool, str]:
                         last_ts = int(last_row[0])
                         last_dt = datetime.fromtimestamp(last_ts, tz=timezone.utc).strftime("%H:%M:%S UTC")
                         lag_min = (time.time() - last_ts) / 60
-                        if lag_min < 10:
+                        green_limit, red_limit = FRESHNESS_LIMITS_MIN[tf]
+                        if lag_min < green_limit:
                             status = "🟢"
-                        elif lag_min < 60:
+                        elif lag_min < red_limit:
                             status = "🟡"
                             degraded = True
                         else:

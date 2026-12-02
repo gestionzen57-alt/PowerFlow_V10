@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from core.v10.v10_cortex_observer import CURRENCIES, LONDON, NEW_YORK, TF_SECONDS, _market_time
-from scripts.v10_news_ledger import paris_time
+from scripts.v10_news_ledger import hygiene_tags, paris_time
 
 UTC = timezone.utc
 SYMBOL = "GBPUSD"
@@ -110,18 +110,75 @@ def epoch(value):
     return None
 
 
-def normalize_stamp(raw, duration, marker=None, created=None, version=None):
-    """Decode broker clocks, including v2.0.0 backfills that copied the raw timestamp."""
-    explicit = epoch(marker)
-    if explicit and raw - explicit in (7200, 10800):
-        return int(explicit), 1
-    if explicit == raw:
-        if version == "v2.0.0" or created is None or raw + duration > created + 120:
-            return raw - 7200, 1
-        return raw, 0
-    if created is not None and raw + duration > created + 120:
-        return raw - 7200, 1
-    return raw, 0
+def normalize_stamp(raw, duration, marker=None, created=None, version=None, close=None):
+    """Return canonical UTC open and broker flag, or None for inconsistent clocks."""
+    raw, explicit, close_ts = epoch(raw), epoch(marker), epoch(close)
+    if raw is None or raw <= 0 or (marker is not None and explicit is None):
+        return None
+    if explicit == 0:
+        explicit = None
+    if explicit is not None and raw - explicit not in (0, 7200, 10800):
+        return None
+    if explicit is not None and explicit != raw:
+        stamp = explicit
+    elif close_ts is not None and raw + duration - close_ts in (7200, 10800):
+        stamp = close_ts - duration
+    elif explicit == raw and version == "v2.0.0":
+        # These backfills copied a fixed GMT+2 clock into the UTC column.
+        stamp = raw - 7200
+    elif created is not None and raw + duration > created + 120:
+        # Prefer the smallest broker offset consistent with the insertion time.
+        stamp = raw - 7200
+        if stamp + duration > created + 120:
+            stamp = raw - 10800
+        if stamp + duration > created + 120:
+            return None
+    else:
+        stamp = raw
+    if close is not None and close_ts not in (raw + duration, stamp + duration):
+        return None
+    return int(stamp), int(stamp != raw)
+
+
+def row_clock(row, duration):
+    created = epoch(row.get("created_ts"))
+    if created is None:
+        created = epoch(row.get("created_at"))
+    return normalize_stamp(row.get("bar_time"), duration, row.get("bar_time_utc"),
+                           created, row.get("fatman_version"), row.get("bar_close_time"))
+
+
+def warmup_status(value):
+    text = str(value).strip().lower()
+    if text in {"1", "1.0", "true"}:
+        return 1
+    if text in {"0", "0.0", "false"}:
+        return 0
+    return None
+
+
+def message_warmup(row):
+    warm = row.get("warmup_ok")
+    if warm is None and isinstance(row.get("forces"), dict):
+        ref = row["forces"].get("gbp", row["forces"].get("GBP"))
+        warm = ref.get("warmup_ok") if isinstance(ref, dict) else None
+    return warm
+
+
+def sdi_quality(tf, forces, warm):
+    """A valid basket carries its sum even when it warrants a warning."""
+    if tf in {"m1", "m5"}:
+        return "ok", None
+    if warmup_status(warm) == 0:
+        return "low_warmup", None
+    if tf == "w1":
+        return "neutral_w1", None
+    if warmup_status(warm) != 1:
+        return "unknown_warmup", None
+    if len(forces) != len(CURRENCIES):
+        return "invalid_sdi", None
+    total = math.fsum(forces.values())
+    return ("ok" if 350 <= total <= 450 else "sum8_warn"), total
 
 
 def is_forming(value):
@@ -144,6 +201,7 @@ def time_masks(ts_utc):
     london_open = weekday and 420 <= minute < 540
     overlap = weekday and 720 <= minute < 945
     return {
+        **hygiene_tags(utc),
         "is_rollover": ny.weekday() in (0, 1, 2, 3, 4, 6) and 960 <= ny_minute < 1080,
         "is_wmr_fix": fix,
         "is_london_open": london_open,
@@ -159,13 +217,16 @@ def make_bar(row, tf, *, live=False):
     if not _numeric(stamp) or stamp <= 0 or is_forming(row.get("is_forming")):
         return None
     duration = TF_SECONDS[tf]
-    created = epoch(row.get("created_ts", row.get("created_at")))
     if live:
         raw = epoch(row.get("bar_time_utc"))
-        if raw is not None and raw > 0:
-            stamp = raw
-    stamp, shifted = ((int(stamp), 0) if live else normalize_stamp(
-        int(stamp), duration, row.get("bar_time_utc"), created, row.get("fatman_version")))
+        stamp, shifted = int(raw if raw is not None and raw > 0 else stamp), 0
+        if row.get("bar_close_time") is not None and epoch(row["bar_close_time"]) != stamp + duration:
+            return None
+    else:
+        clock = row_clock(row, duration)
+        if clock is None:
+            return None
+        stamp, shifted = clock
     close = row.get("close")
     if not _numeric(close) or close <= 0:
         return None
@@ -186,22 +247,16 @@ def make_bar(row, tf, *, live=False):
             value = value.get("value")
         if _numeric(value) and 0 <= value <= 100:
             forces[currency] = value
-    total = sum(forces.values()) if len(forces) == len(CURRENCIES) else None
-    warm = row.get("warmup_ok")
-    if live and warm is None:
-        ref = raw_forces.get("gbp")
-        warm = ref.get("warmup_ok") if isinstance(ref, dict) else None
-    quality = ("low_warmup" if warm == 0 or (tf == "w1" and warm is None) else
-               "drift_sum8" if total is None or not 350 <= total <= 450 else "ok")
-    if tf == "w1" and quality != "ok":
-        forces, total = {}, None
-    if tf in COALITION_TFS | {"d1"} and (total is None or not 350 <= total <= 450):
+    quality, total = sdi_quality(tf, forces, message_warmup(row) if live else row.get("warmup_ok"))
+    if tf not in {"m1", "m5"} and total is None:
         forces = {}
-    if tf == "m5":
-        bar["eur_local"] = forces.get("eur")
     if tf in {"m1", "m5"}:
+        bar["eur_local"] = forces.get("eur")
+        if tf == "m5":
+            bar["radar_jpy"] = forces.get("jpy")
         forces = {key: forces[key] for key in ("gbp", "usd") if key in forces}
-    bar.update(forces=forces, sdi_quality=quality, sum8=total, **time_masks(bar["bar_end_ts"]))
+    bar.update(forces=forces, sdi_quality=quality, sum8=total,
+               sum8_warn=quality == "sum8_warn", **time_masks(bar["bar_end_ts"]))
     return bar
 
 
@@ -210,7 +265,7 @@ def _closed_projection(conn, tf, *, timestamps_only=False):
     columns = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
     if not {"symbol", "bar_time", "close"} <= columns:
         return None
-    clock_columns = ("bar_time", "bar_time_utc", "created_ts", "created_at", "fatman_version", "close")
+    clock_columns = ("bar_time", "bar_time_utc", "created_ts", "created_at", "fatman_version", "bar_close_time", "close")
     wanted = clock_columns if timestamps_only else (
         *clock_columns, "open", "high", "low", "tick_volume", "warmup_ok", *(f"f_{c}" for c in CURRENCIES)
     )

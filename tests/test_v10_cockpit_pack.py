@@ -14,8 +14,7 @@ import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
-import v10_news_ledger as news
-import v10_cockpit_pack as cp
+from scripts import v10_cockpit_pack as cp, v10_news_ledger as news
 
 DAY = datetime(2026, 12, 1, tzinfo=timezone.utc)
 START = int(DAY.timestamp())
@@ -24,7 +23,7 @@ START = int(DAY.timestamp())
 def bar(tf='h1', ts=START, **changes):
     value = dict(_tf=tf, bar_time=ts, bar_time_utc=None,
                  created_at=datetime.fromtimestamp(ts + cp.TF_SECONDS[tf], timezone.utc).isoformat(),
-                 open=1.2, high=1.201, low=1.199, close=1.2, warmup_ok=0,
+                 open=1.2, high=1.201, low=1.199, close=1.2, warmup_ok=1,
                  **{c: 50.0 for c in cp.CURRENCIES})
     value.update(changes)
     return value
@@ -149,7 +148,7 @@ def test_cold_backup_readonly_timeout_and_atomic(source, monkeypatch):
     monkeypatch.setattr(cp.sqlite3, 'connect', connect)
     assert cp.cold_backup()
     assert calls[0][0][0] == f'file:{source.as_posix()}?mode=ro'
-    assert calls[0][1] == {'uri': True, 'timeout': 20.0}
+    assert calls[0][1] == {'uri': True, 'timeout': 5.0}
     assert str(calls[1][0][0]).endswith('.tmp')
     conn = cp.load_cold_db()
     try:
@@ -176,7 +175,8 @@ def test_backup_failure_preserves_cold_and_cockpit(tmp_path, monkeypatch, source
 
 
 @pytest.mark.parametrize('marker,created,expected', [
-    (123, None, START-7200), (0, None, START-7200),
+    (START-7200, None, START-7200), (0, None, START),
+    (START, None, START),
     (None, None, START),
     (None, START+3600, START),
     (None, START+3600-120, START),
@@ -200,9 +200,13 @@ def test_dedup_native_first_then_latest_created_tf_identity():
 
 
 @pytest.mark.parametrize('tf', ['h4', 'h1', 'm30', 'm15'])
-def test_sum8_accepts_warmup_zero_and_boundaries(tf):
+def test_sum8_warns_and_preserves_prices(tf):
     values = [bar(tf, **{c: total/8 for c in cp.CURRENCIES}) for total in (349, 350, 400, 450, 451)]
-    assert len(cp.filter_warmup_sum8(values, tf)) == 3
+    values += [bar(tf, warmup_ok=0), bar(tf, warmup_ok=None), bar(tf, f_gbp=101)]
+    bars = cp.filter_warmup_sum8(values, tf)
+    assert [b["sum8_warn"] for b in bars] == [True, False, False, False, True, False, False, False]
+    assert [b["sdi_quality"] for b in bars[-3:]] == ["low_warmup", "unknown_warmup", "invalid_sdi"]
+    assert all(b["close"] == 1.2 and b["f_gbp"] is None for b in bars[-3:])
 
 
 def test_m5_no_blocking_sum8():
@@ -213,12 +217,13 @@ def test_m5_no_blocking_sum8():
 def test_invalid_ohlc_and_forces(source, value):
     with closing(sqlite3.connect(source)) as conn, conn:
         insert(conn, 'h1', bar(ts=START-3600, high=value))
-        insert(conn, 'h1', bar(ts=START-7200, f_gbp=value))
+        insert(conn, 'h1', bar(ts=START-7200+120, f_gbp=value))
     assert cp.cold_backup()
     conn = cp.load_cold_db()
     try:
         bars = cp.get_bars(conn, 'h1', DAY)
-        assert all(cp.finite(b['high']) and cp.finite(b['f_gbp']) for b in bars)
+        assert all(cp.finite(b['high']) for b in bars)
+        assert any(b['close'] == 1.2 and b['sdi_quality'] == 'invalid_sdi' for b in bars)
     finally:
         conn.close()
 
@@ -270,7 +275,7 @@ def test_unified_live_replay_lookback_ledger_once_and_tf_identity(source, monkey
     try:
         for i, tf in enumerate(cp.TF_ORDER):
             a = cp.analyze_tf(cp.get_bars(conn, tf, DAY), tf, {})
-            assert a['g'] == 45+i
+            assert a['g'] == (None if tf == 'w1' else 45+i)
             assert a['tf'] == tf.upper()
     finally:
         conn.close()
@@ -297,6 +302,7 @@ def test_csv_macro_tag_and_atomic_publication(source, monkeypatch):
     with closing(sqlite3.connect(source)) as conn, conn:
         insert(conn, 'm5', bar('m5', START+12*3600+30*60))
     news.save_ledger([{'event_utc': '2026-12-01T12:30:00Z', 'title': 'NFP', 'currency': 'USD', 'impact': 'High'}])
+    assert cp.cold_backup()
     _, path = cp.build_cockpit(DAY, export_csv=True, replay=True)
     with Path(path).open(encoding='utf-8', newline='') as stream:
         rows = list(csv.DictReader(stream))
@@ -459,6 +465,7 @@ def test_cockpit_pack_macro_veto_core_vs_basket(tmp_path, monkeypatch, source):
     news.save_ledger(ledger_events)
 
     local = datetime(2026, 12, 2, 0, 30, tzinfo=timezone(timedelta(hours=1)))
+    assert cp.cold_backup()
     text, csv_path = cp.build_cockpit(local, export_csv=True, replay=True)
     assert text.startswith("=== V10 COCKPIT REPLAY 2026-12-01 UTC ===")
     assert Path(csv_path).name == "extract_2026-12-01_tagged.csv"
@@ -488,3 +495,41 @@ def test_macro_tag_cache_compatibility_with_scope(monkeypatch, tmp_path):
     assert cache.get_macro_tag(int(datetime(2026, 12, 1, 15, 50, tzinfo=timezone.utc).timestamp())) == "WMR_FIX"
     # Hors fenêtre = None
     assert cache.get_macro_tag(int(datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc).timestamp())) is None
+
+@pytest.mark.parametrize("month,raw_shift,marker_kind,close_shift", [
+    (12, 0, "none", 0), (12, 7200, "utc", 7200), (7, 10800, "utc", 0),
+    (7, 10800, "raw", 10800), (7, 10800, "none", 10800),
+])
+def test_canonical_clock(month, raw_shift, marker_kind, close_shift):
+    stamp = int(datetime(2026, month, 2, 12, tzinfo=timezone.utc).timestamp())
+    raw = stamp + raw_shift
+    marker = {"none": None, "utc": stamp, "raw": raw}[marker_kind]
+    row = bar("h1", raw, bar_time_utc=marker, bar_close_time=stamp + 3600 + close_shift,
+              created_at=stamp + 3605)
+    canonical = cp.normalize_gmt2_to_utc([row])[0]
+    lens = cp.lens.make_bar(row, "h1")
+    assert canonical["ts_utc"] == lens["ts_utc"] == stamp
+    assert canonical["bar_end_ts"] == lens["bar_end_ts"] == stamp + 3600
+    assert cp.normalize_gmt2_to_utc([row | {"bar_close_time": row["bar_close_time"] + 60}]) == []
+
+
+@pytest.mark.parametrize("month,fix_hour,roll_hour", [(1, 15, 21), (3, 15, 20), (7, 14, 20), (10, 15, 20)])
+def test_hygiene_shared_dst_and_endpoints(month, fix_hour, roll_hour):
+    from core.v10 import v10_radar_balises as radar
+
+    day = datetime(2026, month, 27 if month in (3, 10) else 20, tzinfo=timezone.utc)
+    if month == 10:
+        day = day.replace(day=28)
+    fix, roll = list(news.fixed_windows(day))
+    assert fix[1].hour == fix_hour and roll[1].hour == roll_hour
+    assert radar.hygiene(fix[1], ()) == "WMR_FIX"
+    assert radar.hygiene(fix[2], ()) != "WMR_FIX"
+
+
+def test_month_end_and_december_vigilance():
+    day = datetime(2026, 10, 30, 15, tzinfo=timezone.utc)
+    assert "WMR_FIN_MOIS" in news.hygiene_tags(day)
+    assert "WMR_FIN_MOIS" not in news.hygiene_tags(day - timedelta(minutes=1))
+    dec = datetime(2026, 12, 16, 10, tzinfo=timezone.utc)
+    assert set(news.hygiene_tags(dec)) == {"POST_15_DEC", "MI_LONDRES"}
+    assert "POST_15_DEC" not in news.hygiene_tags(dec - timedelta(days=1))

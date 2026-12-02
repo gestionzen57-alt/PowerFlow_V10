@@ -13,10 +13,12 @@ import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-try:
-    from .v10_news_ledger import atomic_write, paris_time, parse_event_time, format_date_block, inject_fixed_windows, resolve_scope
-except ImportError:
-    from v10_news_ledger import atomic_write, paris_time, parse_event_time, format_date_block, inject_fixed_windows, resolve_scope
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from core.v10 import v10_db_lens as lens
+from scripts.v10_news_ledger import atomic_write, paris_time, parse_event_time, format_date_block, inject_fixed_windows, resolve_scope
 
 BACKUP_ROOT = Path("D:/Backup_V10")
 COLD_DB = BACKUP_ROOT / "v10_closed_cold.db"
@@ -30,7 +32,6 @@ TF_SECONDS = {"w1": 604800, "d1": 86400, "h4": 14400, "h1": 3600, "m30": 1800, "
 CURRENCIES = ["f_usd", "f_eur", "f_gbp", "f_jpy", "f_cad", "f_chf", "f_aud", "f_nzd"]
 PAIR_CURRENCIES = ["f_gbp", "f_usd", "f_eur"]
 BASKET_CURRENCIES = ["f_aud", "f_nzd", "f_jpy", "f_cad"]
-WARMUP_TFS = {"h4", "h1", "m30", "m15"}
 
 
 SOURCE_DB = Path("D:/Projet/V10/data/v10_closed.db")
@@ -48,7 +49,7 @@ def cold_backup() -> bool:
     try:
         COLD_DB.parent.mkdir(parents=True, exist_ok=True)
         tmp.unlink(missing_ok=True)
-        src_conn = sqlite3.connect(f"file:{SOURCE_DB.as_posix()}?mode=ro", uri=True, timeout=20.0)
+        src_conn = sqlite3.connect(f"file:{SOURCE_DB.as_posix()}?mode=ro", uri=True, timeout=5.0)
         dst_conn = sqlite3.connect(tmp, timeout=20.0)
         src_conn.backup(dst_conn)
         dst_conn.close()
@@ -82,26 +83,20 @@ def finite(value) -> bool:
 
 
 def created_timestamp(value) -> float | None:
-    if isinstance(value, (int, float)):
-        return float(value) if finite(value) else None
-    dt = parse_event_time(value)
-    return dt.timestamp() if dt else None
+    return lens.epoch(value)
 
 
 def normalize_gmt2_to_utc(bars: list[dict]) -> list[dict]:
     result = []
     for original in bars:
         b = dict(original)
-        if not finite(b.get("bar_time")):
+        duration = TF_SECONDS[b["_tf"]]
+        clock = lens.row_clock(b, duration)
+        if clock is None or lens.is_forming(b.get("is_forming")):
             continue
-        tf = b["_tf"]
-        created = created_timestamp(b.get("created_at"))
-        broker_time = float(b["bar_time"])
-        is_gmt2 = b.get("bar_time_utc") is not None or (
-            created is not None and broker_time + TF_SECONDS[tf] > created + 120)
-        b["is_gmt2"] = int(is_gmt2)
-        b["ts_utc"] = int(broker_time - 7200 if is_gmt2 else broker_time)
+        b["ts_utc"], b["is_gmt2"] = clock
         b["bar_time_utc"] = b["ts_utc"]
+        b["bar_end_ts"] = b["ts_utc"] + duration
         result.append(b)
     return result
 
@@ -109,7 +104,7 @@ def normalize_gmt2_to_utc(bars: list[dict]) -> list[dict]:
 def deduplicate_bars(bars: list[dict]) -> list[dict]:
     best = {}
     def priority(b):
-        created = created_timestamp(b.get("created_at"))
+        created = created_timestamp(b.get("created_at", b.get("created_ts")))
         return (b["is_gmt2"], -(created if created is not None else float("-inf")))
     for b in bars:
         key = (b["_tf"], b["ts_utc"])
@@ -119,8 +114,19 @@ def deduplicate_bars(bars: list[dict]) -> list[dict]:
 
 
 def filter_warmup_sum8(bars: list[dict], tf: str) -> list[dict]:
-    return [b for b in bars if all(finite(b.get(c)) for c in CURRENCIES)
-            and (tf not in WARMUP_TFS or 350.0 <= sum(float(b[c]) for c in CURRENCIES) <= 450.0)]
+    result = []
+    for row in bars:
+        b = dict(row)
+        keys = PAIR_CURRENCIES if tf == "m5" else CURRENCIES
+        forces = {key: b.get(key) for key in keys
+                  if lens._numeric(b.get(key)) and 0 <= b[key] <= 100}
+        quality, total = lens.sdi_quality(tf, forces, b.get("warmup_ok"))
+        if tf != "m5" and total is None:
+            forces = {}
+        b.update({key: forces.get(key) for key in CURRENCIES},
+                 sdi_quality=quality, sum8=total, sum8_warn=quality == "sum8_warn")
+        result.append(b)
+    return result
 
 
 def get_bars(conn: sqlite3.Connection, tf: str, target_date: datetime) -> list[dict]:
@@ -131,7 +137,7 @@ def get_bars(conn: sqlite3.Connection, tf: str, target_date: datetime) -> list[d
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
         return []
     columns = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')}
-    required = {"symbol", "bar_time", "open", "high", "low", "close"} | set(CURRENCIES)
+    required = {"symbol", "bar_time", "close"}
     if not required <= columns:
         return []
     start = utc_day_start(target_date)
@@ -139,12 +145,12 @@ def get_bars(conn: sqlite3.Connection, tf: str, target_date: datetime) -> list[d
     end = int((start + timedelta(days=1)).timestamp())
     cutoff = min(end, int(datetime.now(timezone.utc).timestamp()))
     cursor = conn.execute(f'SELECT * FROM "{table}" WHERE symbol=? AND bar_time>=? AND bar_time<?',
-                          (SYMBOL, lower, end + 7200))
+                          (SYMBOL, lower, end + 10800))
     names = [col[0] for col in cursor.description]
     raw = [dict(zip(names, row), _tf=tf) for row in cursor]
     bars = deduplicate_bars(normalize_gmt2_to_utc(raw))
-    bars = [b for b in bars if lower <= b["ts_utc"] and b["ts_utc"] + TF_SECONDS[tf] <= cutoff
-            and all(finite(b.get(c)) for c in ("open", "high", "low", "close"))]
+    bars = [b for b in bars if lower <= b["ts_utc"] and b["bar_end_ts"] <= cutoff
+            and all(finite(b.get(c)) and b[c] > 0 for c in ("open", "high", "low", "close"))]
     return filter_warmup_sum8(bars, tf)
 
 
@@ -187,14 +193,10 @@ def analyze_tf(bars: list[dict], tf: str, key_levels: dict) -> dict:
         return default
 
     last = bars[-1]
-    g = last["f_gbp"]
-    u = last["f_usd"]
-    e = last["f_eur"]
-    gu = g - u
-    eg = e - g
-
-    # Top 2 / Bot 2 du panier (AUD/NZD/JPY/CAD)
-    basket_vals = {c: last[c] for c in BASKET_CURRENCIES}
+    g, u, e = (last.get(c) for c in PAIR_CURRENCIES)
+    gu = g - u if g is not None and u is not None else None
+    eg = e - g if e is not None and g is not None else None
+    basket_vals = {c: last[c] for c in BASKET_CURRENCIES if finite(last.get(c))}
     sorted_basket = sorted(basket_vals.items(), key=lambda x: x[1], reverse=True)
     top2 = [f"{k[2:].upper()}:{v:.1f}" for k, v in sorted_basket[:2]]
     bot2 = [f"{k[2:].upper()}:{v:.1f}" for k, v in sorted_basket[-2:]]
@@ -214,8 +216,7 @@ def analyze_tf(bars: list[dict], tf: str, key_levels: dict) -> dict:
         "tf": TF_LABELS[tf],
         "bars": len(bars),
         "close": last["close"],
-        "g": round(g, 1), "u": round(u, 1), "e": round(e, 1),
-        "gu": round(gu, 1), "eg": round(eg, 1),
+        "g": g, "u": u, "e": e, "gu": gu, "eg": eg,
         "top2": " ".join(top2),
         "bot2": " ".join(bot2),
         "pos_pct": pos_pct,
@@ -290,7 +291,7 @@ def get_macro_veto_block(target_date: datetime, ledger=None) -> str:
 
 def build_cockpit(target_date: datetime, export_csv: bool = False, replay: bool = False) -> tuple[str, str | None]:
     target_date = utc_day_start(target_date)
-    if not cold_backup():
+    if not replay and not cold_backup():
         raise RuntimeError("Cold backup échoué; cockpit existant conservé")
     conn = load_cold_db()
     try:
@@ -299,7 +300,7 @@ def build_cockpit(target_date: datetime, export_csv: bool = False, replay: bool 
     finally:
         conn.close()
     ledger = load_macro_ledger()  # One disk read for text and CSV, all TFs.
-    events = list(ledger)
+    events = [event for event in ledger if event.get("source") != "fixed_window"]
     for offset in (-1, 0, 1):
         events.extend(inject_fixed_windows(target_date + timedelta(days=offset)))
     events = list({(e.get("event_utc"), e.get("currency"), e.get("title")): e for e in events}.values())
@@ -310,15 +311,19 @@ def build_cockpit(target_date: datetime, export_csv: bool = False, replay: bool 
              "MURS HTF | " + " | ".join(f"{k}:{v:.5f}" for k, v in levels.items()),
              "TF   Close      G     U     E     G-U    E-G    Top2 / Bot2                 Pos%   ATR14"]
     csv_rows = []
-    headers = ["tf", "bar_time_utc", "bar_time_paris", "open", "high", "low", "close"] + CURRENCIES + ["macro_tag"]
+    headers = ["tf", "bar_time_utc", "bar_time_paris", "open", "high", "low", "close"] + CURRENCIES + ["macro_tag", "sdi_quality", "sum8", "sum8_warn", "tick_volume", "bar_end_utc"]
     for tf, bars in bars_by_tf.items():
         if not bars:
             lines.append(f"{TF_LABELS[tf]:<4} N/A (aucune barre close valide dans le lookback)")
             continue
         a = analyze_tf(bars, tf, {})
         atr = f"{a['atr14']:.1f}" if a["atr14"] is not None else "N/A (<15 barres closes)"
-        lines.append(f"{a['tf']:<4} {a['close']:.5f} {a['g']:5.1f} {a['u']:5.1f} {a['e']:5.1f} "
-                     f"{a['gu']:+6.1f} {a['eg']:+6.1f} {a['top2']} / {a['bot2']} {a['pos_pct']:5.1f} {atr}")
+        metrics = " ".join(f"{format(a[key], spec) if a[key] is not None else '—':>5}"
+                           for key, spec in (("g", ".1f"), ("u", ".1f"), ("e", ".1f"),
+                                             ("gu", "+.1f"), ("eg", "+.1f")))
+        basket = f"{a['top2']} / {a['bot2']}" if a["top2"] else "—"
+        quality = bars[-1]["sdi_quality"]
+        lines.append(f"{a['tf']:<4} {a['close']:.5f} {metrics} {basket} {a['pos_pct']:5.1f} {atr} · {quality}")
         if export_csv:
             day_start = int(target_date.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
             for b in bars:
@@ -326,8 +331,10 @@ def build_cockpit(target_date: datetime, export_csv: bool = False, replay: bool 
                     continue
                 dt = datetime.fromtimestamp(b["ts_utc"], timezone.utc)
                 csv_rows.append([TF_LABELS[tf], dt.isoformat(), paris_time(dt).isoformat(),
-                                 *[b[c] for c in ("open", "high", "low", "close")],
-                                 *[b[c] for c in CURRENCIES], macro_tag(b["ts_utc"], events)])
+                                 *[b.get(c) for c in ("open", "high", "low", "close")],
+                                 *[b[c] for c in CURRENCIES], macro_tag(b["bar_end_ts"], events),
+                                 b["sdi_quality"], b["sum8"], b["sum8_warn"], b.get("tick_volume"),
+                                 datetime.fromtimestamp(b["bar_end_ts"], timezone.utc).isoformat()])
     lines.extend(["", get_macro_veto_block(target_date, events)])
     csv_path = None
     if export_csv:

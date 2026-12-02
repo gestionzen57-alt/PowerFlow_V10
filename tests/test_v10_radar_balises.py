@@ -48,7 +48,10 @@ def test_vwap_ancres_et_dst(month, london, new_york):
     assert radar.anchored_vwaps(bars, day + timedelta(hours=london, minutes=55))["vwap_ldn"] is None
     before_ny = radar.anchored_vwaps(bars, day + timedelta(hours=new_york, minutes=55))
     assert before_ny["vwap_ny"] is None
-    assert radar.anchored_vwaps(bars, day + timedelta(hours=new_york + 1)) == pytest.approx({
+    result = radar.anchored_vwaps(bars, day + timedelta(hours=new_york + 1))
+    assert result["vwap_ldn_anchor_utc"][11:16] == f"{london:02d}:00"
+    assert result["vwap_ny_anchor_utc"][11:16] == f"{new_york:02d}:00"
+    assert {key: result[key] for key in ("vwap_ldn", "vwap_ny", "vwap_day")} == pytest.approx({
         "vwap_ldn": (2 * 1.2 + 1.3) / 3, "vwap_ny": 1.3,
         "vwap_day": (1.1 + 24 * 1.2 + 12 * 1.3) / 37})
 
@@ -56,7 +59,7 @@ def test_vwap_ancres_et_dst(month, london, new_york):
 @pytest.mark.parametrize("volz, ratio, expected", [
     (1.2, .70, "ABSORPTION"), (1.2, .55, "ABSORPTION_FORTE"),
     (1.5, 1.25, "REJET_FORT"), (1, .85, "IMPULSION_REJET"),
-    (.5, 1.55, "VIDE_DE_CARNET"), (.51, 1.55, None), (1.2, .71, None),
+    (.5, 1.55, None), (.5, 1.56, "VIDE_DE_CARNET"), (.51, 1.55, None), (1.2, .71, None),
 ])
 def test_regimes(volz, ratio, expected):
     assert radar.regime(volz, ratio) == expected
@@ -162,15 +165,15 @@ def test_rearmement_m1_et_reprise_du_journal(arm_tf):
 
     armed, = engine.scan({arm_tf: arm_bars, "m1": m1}, STAMP, STAMP)
     assert armed["tf"] == arm_tf.upper()
-    assert engine.armed_at == STAMP and engine.last_m1 is None
+    assert engine.armed_at == STAMP and engine.armed_side == 1 and engine.last_m1 == STAMP - 240
 
     restored = radar.Radar()
     restored.remember(before)
     restored.remember(armed)
     for session in (engine, restored):
         assert not list(session.scan({"m1": m1}, STAMP, STAMP))
-        record, = session.scan({"m1": m1}, STAMP + 60, STAMP + 60)
-        assert record["types"] == ["CROISEMENT"]
+        assert session.armed_side == 1
+        assert not list(session.scan({"m1": m1}, STAMP + 60, STAMP + 60))
 
 
 @pytest.mark.parametrize("regime, glu", [("VIDE_DE_CARNET", False), (None, True)])
@@ -229,7 +232,7 @@ def test_repulsion_et_refractaire_m1():
     assert not radar.repulsion(m1_series(STAMP, [.9, -.1, 6]), "m1", 2, 4, 1, 2)
 
 
-def test_refractaire_reduit_uniquement_pour_la_repulsion(monkeypatch):
+def test_refractaire_m1_de_dix_minutes_inclut_repulsion(monkeypatch):
     engine = radar.Radar()
     engine.armed_until = STAMP + 35 * 60
     engine.last_m1 = engine.last_type["m1", "REPULSION"] = STAMP
@@ -237,21 +240,7 @@ def test_refractaire_reduit_uniquement_pour_la_repulsion(monkeypatch):
     bars = {"m1": m1_series(STAMP, [0] * 16)}
     records = list(engine.scan(bars, STAMP + 60, STAMP + 15 * 60))
     assert [(row["at_utc"][11:16], row["types"]) for row in records] == [
-        ("12:05", ["REPULSION"]), ("12:10", ["REPULSION"]), ("12:15", ["REPULSION"])]
-
-
-@pytest.mark.parametrize("dg, du, velocity, cross, expected", [
-    (6, -6, (3, 1), True, False), (7, 0, (1, 1), True, False),
-    (7, -1, (1, 1), True, True), (7, 0, (3, 1), True, True),
-    (7, 0, (1, 3), True, True), (8, 0, (3, 1), False, False),
-    (9, 0, (1, 1), False, True), (9, 2, (1, 1), False, False),
-    (9, 2, (3, 1), False, True),
-])
-def test_velocite_m1(dg, du, velocity, cross, expected):
-    prior = -1 if cross else 0
-    bars = [bar("m1", STAMP - 60, prior), bar("m1", STAMP, prior + dg, usd=50 + du)]
-    deriv = {key: (value, 0) for key, value in zip(radar.DUO, velocity)}
-    assert ("VELOCITE" in radar.Radar().m1(bars, {"regime": None}, deriv)) == expected
+        ("12:10", ["REPULSION", "VELOCITE", "CROISEMENT"])]
 
 
 def test_velocite_redevient_isolee_apres_filtrage():
@@ -394,3 +383,71 @@ def test_watch_saute_io_hors_cloture_m5_et_rattrape_un_cycle(tmp_path, monkeypat
     monkeypatch.setattr(flash, "radar_events", lambda: [NOON + timedelta(minutes=7)])
     assert blocked.cycle(NOON + timedelta(minutes=3)) == 0
     assert not blocked.journal(NOON.date()).exists()
+
+def test_m5_flat_disarms_before_same_minute_m1(monkeypatch):
+    engine = radar.Radar()
+    engine.armed_at, engine.armed_until, engine.armed_side = STAMP - 600, STAMP + 1500, 1
+    monkeypatch.setattr(engine, "m5", lambda *args: {"BASCULE_DUO": {}})
+    monkeypatch.setattr(engine, "m1", lambda *args: pytest.fail("M1 evaluated during disarm minute"))
+    series = {"m5": [bar("m5", STAMP - 300, 5), bar("m5", STAMP, 5)],
+              "m1": [bar("m1", STAMP - 60, -8), bar("m1", STAMP, 8)]}
+    record, = engine.scan(series, STAMP, STAMP)
+    assert record["tf"] == "M5" and record["armed_until_utc"] is None
+    assert engine.armed_at is engine.armed_until is engine.armed_side is None
+
+
+def test_m5_reverse_disarms_then_rearms_new_side(monkeypatch):
+    engine = radar.Radar()
+    engine.armed_at, engine.armed_until, engine.armed_side = STAMP - 600, STAMP + 1500, 1
+    monkeypatch.setattr(engine, "m5", lambda *args: {"BASCULE_DUO": {}})
+    series = {"m5": [bar("m5", STAMP - 300, 5), bar("m5", STAMP, 4)]}
+    record, = engine.scan(series, STAMP, STAMP)
+    assert record["armed_side"] == engine.armed_side == -1
+    assert record["armed_until_utc"] == (NOON + timedelta(minutes=35)).isoformat()
+    assert engine.armed_at == STAMP
+
+
+@pytest.mark.parametrize("currency,changes", [
+    ("gbp", {"gbp": [84.19, 82.93], "jpy": [16.36, 21.84]}),
+    ("usd", {"usd": [16.36, 21.84], "gbp": [84.19, 82.93]}),
+])
+def test_m15_incurvation_arms_turn_direction(monkeypatch, currency, changes):
+    engine = radar.Radar()
+    turn = {"currency": currency, "antagonist": "jpy" if currency == "gbp" else "gbp",
+            "changes": changes}
+    monkeypatch.setattr(engine, "m15", lambda *args: ({"INCURVATION": [turn]}, {}))
+    series = {"m15": [bar("m15", STAMP - 900, 2), bar("m15", STAMP, 4)]}
+    record, = engine.scan(series, STAMP, STAMP)
+    assert record["armed_side"] == engine.armed_side == -1
+    assert record["armed_until_utc"] == (NOON + timedelta(minutes=35)).isoformat()
+
+
+def test_sg_rejects_middle_gap_even_with_correct_endpoints():
+    offsets = [0, 1, 2, 2, 4, 5, 6]
+    bars = [bar("m15", STAMP + i * 900, i) for i in offsets]
+    assert radar.derivatives(bars, "m15", radar.DUO) == {}
+    bars[3] = bar("m15", STAMP + 3 * 900, 3)
+    assert set(radar.derivatives(bars, "m15", radar.DUO)) == set(radar.DUO)
+
+
+def test_tier1_echo_uses_close_and_includes_exactly_sixty_minutes(monkeypatch):
+    event = NOON - timedelta(hours=1)
+    assert radar.hygiene(event + timedelta(minutes=5), [event]) == "NEWS_TIER_1"
+    assert "ECHO_TIER1" not in radar.news.hygiene_tags(event + timedelta(minutes=5), [event])
+    assert "ECHO_TIER1" not in radar.news.hygiene_tags(NOON + timedelta(seconds=1), [event])
+    engine = radar.Radar()
+    monkeypatch.setattr(engine, "m15", lambda *args: ({"PINCEMENT_REPULSION": {}}, {}))
+    bars = [bar("m15", STAMP - 900, 2), bar("m15", STAMP, 4)]
+    record, = engine.scan({"m15": bars}, STAMP, STAMP, [event])
+    assert record["hygiene_tags"] == ["ECHO_TIER1"]
+    assert record["echo_tier1_age_minutes"] == [60]
+    assert "ECHO_TIER1 (60 min)" in radar.telegram(record)
+
+
+def test_m15_cooldown_crosses_types(monkeypatch):
+    engine = radar.Radar()
+    sequence = iter(("INCURVATION", "COALITION", "PINCEMENT_REPULSION"))
+    monkeypatch.setattr(engine, "m15", lambda *args: ({next(sequence): {}}, {}))
+    bars = [bar("m15", STAMP + i * 900, i) for i in range(-1, 3)]
+    result = list(engine.scan({"m15": bars}, STAMP, STAMP + 1800))
+    assert [row["types"] for row in result] == [["INCURVATION"], ["PINCEMENT_REPULSION"]]

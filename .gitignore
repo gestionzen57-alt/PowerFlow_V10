@@ -19,6 +19,7 @@ reports/
 # Secrets
 .env
 config/telegram.json
+config/telegram_hermes.json
 config/telegram.json.bak*
 config/dashboard.json
 config/dashboard_certs/
@@ -26,6 +27,7 @@ config/dashboard_certs/
 # IDE
 .vscode/
 .idea/
+.zcode/
 *.swp
 
 # OS
@@ -46,3 +48,4 @@ NUL
 
 data/
 exports/replay/
+exports/

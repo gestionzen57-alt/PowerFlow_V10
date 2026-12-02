@@ -35,13 +35,13 @@ def table(db, tf):
     currency_columns = ", ".join(f"f_{c} REAL" for c in flash.lens.CURRENCIES)
     db.execute(f"""CREATE TABLE closed_{tf}(
         symbol TEXT, bar_time INTEGER, bar_time_utc INTEGER, created_at TEXT, is_forming INTEGER,
-        open REAL, high REAL, low REAL, close REAL, tick_volume INTEGER, {currency_columns}
+        open REAL, high REAL, low REAL, close REAL, tick_volume INTEGER, warmup_ok INTEGER, {currency_columns}
     )""")
 
 
-def insert(db, tf, stamp, *, marker=None, created=None, forming=0, symbol="GBPUSD", close=1.301, **forces):
+def insert(db, tf, stamp, *, marker=None, created=None, forming=0, symbol="GBPUSD", close=1.301, warmup=None, **forces):
     values = (symbol, stamp, marker, created, forming, close, close + 0.001, close - 0.001,
-              close, 100, *strengths(**forces).values())
+              close, 100, warmup, *strengths(**forces).values())
     placeholders = ", ".join("?" for _ in values)
     db.execute(f"INSERT INTO closed_{tf} VALUES ({placeholders})", values)
 
@@ -75,7 +75,7 @@ def test_normalisation_utc_dedoublonnage_et_epps(tmp_path):
     with closing(sqlite3.connect(source)) as db:
         table(db, "m1")
         insert(db, "m1", STAMP - 600, close=1.31)
-        insert(db, "m1", STAMP - 600 + 7200, marker=123, close=1.32)
+        insert(db, "m1", STAMP - 600 + 7200, marker=STAMP - 600, close=1.32)
         insert(db, "m1", STAMP - 540 + 7200, created=NOW.isoformat(), close=1.33)
         insert(db, "m1", STAMP - 480, forming=1)
         insert(db, "m1", STAMP - 420, symbol="EURUSD")
@@ -271,9 +271,9 @@ def test_telegram_mobile_et_fiche(tmp_path, monkeypatch):
     assert "❌ SI M5 clôture au-dessous de 1.30067 (support VWAP jour)" in lines[6]
     assert lines[7].endswith("⛔ Prochain veto : WMR FIX 16:45 Paris")
     assert not any(term in telegram for term in ("KER", "dLogit", "vol_rel"))
-    assert len(report.splitlines()) <= 36
-    assert "📊 VWAP 1.30067 (±0.0p) · POC 1.30100 · VolZ —" == lines[8]
-    assert "Volume UTC · VWAP jour M5 1.30067 (±1σ 1.30067–1.30067) · POC M1 1.30100 · VolZ M5 —" in report
+    assert len(report.splitlines()) <= 38
+    assert "📊 VWAP 1.30067 (±0.0p) · POC 1.30100 · VolZ —" in lines[8]
+    assert "Volume UTC · VWAP jour M5 hors rollover 1.30067 (±1σ 1.30067–1.30067) · POC M1 1.30100 · VolZ M5 —" in report
 
 
 @pytest.mark.parametrize(("hour", "minute", "session", "light", "motif"), [
@@ -326,7 +326,7 @@ def test_telegram_news_et_heure_paris_ete(tmp_path, monkeypatch):
     assert "14:00 Paris (12:00U)" in lines[0]
     assert lines[1] == "🔴 MAINS DANS LES POCHES — Annonce majeure GBP à ±5 min"
     assert lines[7] == ("⏰ QUAND · Annonce à ±5 min GBP Statistique britannique à 14:05 Paris"
-                        " · ⛔ Prochain veto : WMR FIX 17:45 Paris")
+                        " · ⛔ Prochain veto : WMR FIX 16:45 Paris")
     earlier = now - timedelta(seconds=1)
     _, telegram = flash.build_report(mobile_bars(earlier), earlier)
     assert "Annonce à ±5 min" not in telegram
@@ -413,7 +413,7 @@ def test_dry_run(cold_db, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(flash, "send_flash", lambda _: pytest.fail("Envoi pendant le dry-run"))
     assert flash.main(["--dry-run", "--send-telegram", "--out-dir", str(out), "--drive-dir", str(drive)]) == 0
     report, telegram = capsys.readouterr().out.split("\nAperçu Telegram\n")
-    assert len(report.rstrip().splitlines()) <= 36
+    assert len(report.rstrip().splitlines()) <= 38
     assert len(telegram.splitlines()) == 9
     assert "OBSERVATION_ONLY" in report and "Paris" in report
     assert "Fraîcheur DB · retard M1 0.00 min" in report
@@ -564,3 +564,28 @@ def test_watch_reste_actif_apres_erreur_et_s_arrete(monkeypatch):
                      {"refresh": True, "notify": False, "notice": None},
                      {"refresh": False, "notify": True, "notice": "Pré-alerte WMR Fix"}]
     assert sleeps == [58, 1, 58, 59]
+
+@pytest.mark.parametrize("warm,value,quality", [
+    (1, 42, "sum8_warn"), (0, 50, "low_warmup"), (None, 50, "unknown_warmup"),
+    (1, 101, "invalid_sdi"),
+])
+def test_m15_cold_price_and_sdi(tmp_path, warm, value, quality):
+    path = tmp_path / "cold-m15.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        table(db, "m15")
+        insert(db, "m15", STAMP - 900, warmup=warm, **dict.fromkeys(flash.lens.CURRENCIES, value))
+    with closing(flash.lens.open_readonly(path)) as db:
+        brief, = flash.load_bars(db, "m15", STAMP)
+        radar, = flash.load_bars(db, "m15", STAMP, radar=True)
+    assert brief == radar
+    assert brief["close"] == 1.301 and brief["tick_volume"] == 100
+    assert brief["sdi_quality"] == quality
+    bars = {tf: [] for tf in (*flash.TFS, "w1")}
+    bars["m15"] = [brief]
+    report, _ = flash.build_report(bars, NOW)
+    line = next(line for line in report.splitlines() if line.startswith("M15 |"))
+    assert quality in line
+    if quality == "sum8_warn":
+        assert brief["sum8"] == 336 and len(brief["forces"]) == 8 and "42.0" in line
+    else:
+        assert not brief["forces"] and brief["sum8"] is None

@@ -42,7 +42,7 @@ def _bar(tf, end, *, gbp=60, usd=45, eur=50, close=1.3005, high=None, low=None, 
     forces = {**dict.fromkeys(CURRENCIES, 50), **other, "gbp": gbp, "usd": usd, "eur": eur}
     row = dict(bar_time=end - TF_SECONDS[tf], close=close, open=close,
                high=close + 0.0001 if high is None else high,
-               low=close - 0.0001 if low is None else low, tick_volume=volume,
+               low=close - 0.0001 if low is None else low, tick_volume=volume, warmup_ok=1,
                **{f"f_{c}": v for c, v in forces.items()})
     return make_bar(row, tf)
 
@@ -92,10 +92,10 @@ def test_atomic_wal_copy_and_normalization_dedup_symbol_w1(tmp_path):
                 (NOON, 0, 1.32), (NOON + 300, 1, 1.34)]
             assert all(b["symbol"] == "GBPUSD" and b["tf_chart"] == b["tf_fatman"] == "M5" for b in bars)
             weekly = load_bars(conn, "w1", DAY - 15 * 86400, NOON)
-            assert [b["sdi_quality"] for b in weekly] == ["drift_sum8", "low_warmup"]
+            assert [b["sdi_quality"] for b in weekly] == ["neutral_w1", "low_warmup"]
             assert all(not b["forces"] and b["sum8"] is None and b["high"] > b["low"] for b in weekly)
             h4 = load_bars(conn, "h4", DAY - 86400, NOON)[0]
-            assert h4["sdi_quality"] == "drift_sum8" and not h4["forces"]
+            assert h4["sum8_warn"] and h4["sum8"] == 160 and len(h4["forces"]) == 8
 
 
 def test_clock_masks_and_paris_seasons():
@@ -417,7 +417,7 @@ def test_cortex_observe_path_ignores_forming_and_journals_closed(tmp_path):
                                      news_ledger_path=str(tmp_path / "ledger.json")))
 
     async def run():
-        payload = json.dumps(dict(symbol="GBPUSD", bar_time=NOON, close=1.3,
+        payload = json.dumps(dict(symbol="GBPUSD", bar_time=NOON, close=1.3, warmup_ok=1,
                                   forces=dict.fromkeys(CURRENCIES, 50))).encode()
         journal = tmp_path / "oeil_alertes.jsonl"
         await cortex._process_message(b"forming.h1", payload)
@@ -576,9 +576,9 @@ def test_bootstrap_copied_v20_clock_and_weekly_warmup(tmp_path, monkeypatch):
     monkeypatch.setattr(module.time, "time", lambda: NOON+7300)
     observer = module.create_observer(module.ObserverConfig(timeframes=["h1", "w1"], output_dir=str(tmp_path)))
     try:
-        assert observer.bootstrap_from_closed_db(path) == {"w1": 1, "h1": 1}
+        assert observer.bootstrap_from_closed_db(path) == {"w1": 0, "h1": 1}
         assert observer.last_bar_time["GBPUSD", "h1"] == NOON
-        assert observer.last_bar_time["GBPUSD", "w1"] == DAY - 21*86400
+        assert ("GBPUSD", "w1") not in observer.last_forces
     finally:
         observer.stop()
 
@@ -589,7 +589,7 @@ def test_daily_invalid_numbers_and_text_forming(tmp_path):
         _row(conn, "d1", DAY-86400, forming="True")
     with cold_connection(_db(tmp_path)) as conn:
         bar, = load_bars(conn, "d1", DAY-2*86400, NOON)
-    assert bar["forces"] == {} and bar["sdi_quality"] == "drift_sum8"
+    assert len(bar["forces"]) == 8 and bar["sum8_warn"]
     assert make_bar(dict(bar_time=True, close=1.3), "m5") is None
 
 

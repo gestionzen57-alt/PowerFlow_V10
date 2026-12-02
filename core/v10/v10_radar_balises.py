@@ -6,10 +6,11 @@ from datetime import datetime, time, timedelta, timezone
 from functools import lru_cache
 from math import floor, fsum, sqrt
 from statistics import mean, median, pstdev
-from zoneinfo import ZoneInfo
 
 from core.v10.v10_db_lens import TF_SECONDS
 from core.v10.v10_htf_walls import PIP
+from core.v10.v10_cortex_observer import LONDON, NEW_YORK, _market_time
+from scripts import v10_news_ledger as news
 
 UTC = timezone.utc
 DUO = ("gbp", "usd")
@@ -20,11 +21,6 @@ DEFAULT_DAILY_CAP = 16
 DAILY_GROUPS = {"h1": "ambient", "m30": "ambient", "m1": "m1"}
 DAILY_GROUP_CAPS = {"ambient": 4, "m1": 6}
 M1_VOLUME_START = int(datetime(2026, 11, 27, tzinfo=UTC).timestamp())
-
-
-@lru_cache(maxsize=3)
-def zone(name):
-    return ZoneInfo(name)
 
 
 def utc(stamp):
@@ -55,8 +51,9 @@ def dominance(gbp, usd):
 
 
 def session_anchor(now, name, hour):
-    local = now.astimezone(zone(name))
-    return datetime.combine(local.date(), time(hour), local.tzinfo).astimezone(UTC)
+    local = _market_time(now, name)
+    midday = datetime.combine(local.date(), time(12), UTC)
+    return _market_time(midday, name).replace(hour=hour, minute=0).astimezone(UTC)
 
 
 def anchored_vwaps(bars, now):
@@ -68,26 +65,32 @@ def anchored_vwaps(bars, now):
               for bar in bars if bar["bar_end_ts"] <= now.timestamp() and valid_ohlcv(bar)]
     result = {}
     for key, anchor in anchors.items():
-        window = [(price, vol) for stamp, price, vol in priced if stamp >= anchor.timestamp()]
+        result[f"{key}_anchor_utc"] = anchor.isoformat()
+        window = [(price, vol) for stamp, price, vol in priced if stamp >= anchor.timestamp()
+                  and (key != "vwap_day" or not in_rollover(utc(stamp)))]
         total = fsum(vol for _, vol in window)
         result[key] = fsum(price * vol for price, vol in window) / total if len(window) >= 12 else None
     return result
 
 
 def in_rollover(now):
-    return time(16) <= now.astimezone(zone("America/New_York")).time() < time(18)
+    return time(16) <= _market_time(now, NEW_YORK).time() < time(18)
+
+
+@lru_cache(maxsize=8)
+def daily_windows(day):
+    return tuple(news.fixed_windows(datetime.combine(day, time(), UTC)))
 
 
 def hygiene(now, events):
-    london = now.astimezone(zone("Europe/London")).time()
-    new_york = now.astimezone(zone("America/New_York")).time()
-    if time(15, 45) <= london < time(16, 5):
-        return "WMR_FIX"
-    if in_rollover(now):
-        return "ROLLOVER"
-    if london < time(7) or new_york >= time(16):
+    for title, start, end in daily_windows(now.date()):
+        if start <= now < end:
+            return title
+    london = _market_time(now, LONDON)
+    new_york = _market_time(now, NEW_YORK)
+    if london.weekday() >= 5 or london.time() < time(7) or new_york.time() >= time(16):
         return "HORS_SESSION_ACTIVE"
-    if any(abs(now - event) <= timedelta(minutes=5) for event in events):
+    if any(news.is_immediate(now, event) for event in events):
         return "NEWS_TIER_1"
     return None
 
@@ -104,7 +107,7 @@ def sir(bar):
 def regime(volz, sir_rel):
     if volz is None or sir_rel is None:
         return None
-    if sir_rel >= 1.55 and volz <= 0.5:
+    if sir_rel > 1.55 and volz <= 0.5:
         return "VIDE_DE_CARNET"
     if volz >= 1.2 and sir_rel <= 0.70:
         return "ABSORPTION_FORTE" if sir_rel <= 0.55 else "ABSORPTION"
@@ -159,7 +162,10 @@ def poc_m1(bars, now):
 
 def consecutive(bars, tf, count):
     tail = bars[-count:]
-    if len(tail) == count and tail[-1]["bar_end_ts"] - tail[0]["bar_end_ts"] == (count - 1) * TF_SECONDS[tf]:
+    if len(tail) == count and all(
+        newer["bar_end_ts"] - older["bar_end_ts"] == TF_SECONDS[tf]
+        for older, newer in zip(tail, tail[1:])
+    ):
         return tail
     return []
 
@@ -175,6 +181,14 @@ def gap(bar):
     if all(currency in forces for currency in DUO):
         return forces["gbp"] - forces["usd"]
     return None
+
+
+def gap_slope(bars, tf):
+    tail = consecutive(bars, tf, 2)
+    if not tail:
+        return None
+    before, after = map(gap, tail)
+    return sign(after - before) if before is not None and after is not None else None
 
 
 def extreme(value, low, high):
@@ -254,6 +268,7 @@ class Radar:
         self.daily_cap = daily_cap
         self.armed_until = None
         self.armed_at = None
+        self.armed_side = None
         self.glu = None
         self.coalitions = {}
         self.last_type = {}
@@ -261,6 +276,11 @@ class Radar:
         self.last_m15 = None
         self.counts = Counter()
         self.group_counts = Counter()
+
+    def disarm(self):
+        self.armed_until = None
+        self.armed_at = None
+        self.armed_side = None
 
     def has_budget(self, tf, day):
         if self.counts[day] >= self.daily_cap:
@@ -296,11 +316,15 @@ class Radar:
         if tf == "m15":
             self.last_m15 = stamp
         if armed_until is None:
-            self.armed_at = None
+            self.disarm()
         elif tf in {"m15", "m5"} and armed_until == stamp + 35 * 60:
-            self.armed_at = stamp
-            self.last_m1 = None
-        self.armed_until = armed_until
+            side = record.get("armed_side")
+            if side not in (-1, 1):
+                self.disarm()
+            else:
+                self.armed_at = stamp
+                self.armed_side = side
+                self.armed_until = armed_until
 
     def ambient(self, tf, bars, deriv):
         previous, current = bars[-2:]
@@ -403,6 +427,7 @@ class Radar:
 
     def scan(self, bars, start, end, events=(), *, emit_after=None):
         """Traite [start, end] par clôture. Les barres antérieures servent de contexte."""
+        events = tuple(events)
         series = {tf: bars.get(tf, []) for tf in RADAR_TFS}
         ends = {tf: [bar["bar_end_ts"] for bar in records] for tf, records in series.items()}
         market = None
@@ -411,13 +436,16 @@ class Radar:
             now = utc(stamp)
             veto = hygiene(now, events)
             if veto or (self.armed_until is not None and stamp >= self.armed_until):
-                self.armed_until = None
-                self.armed_at = None
+                self.disarm()
             indices = {tf: bisect_right(ends[tf], stamp) for tf in RADAR_TFS}
             fresh = {tf for tf, i in indices.items() if i and ends[tf][i - 1] == stamp}
             if not fresh.intersection(COOLDOWNS):
                 continue
             cut = {tf: series[tf][:i] for tf, i in indices.items()}
+            m5_invalidates = ("m5" in fresh and self.armed_until is not None
+                              and gap_slope(cut["m5"], "m5") != self.armed_side)
+            if m5_invalidates:
+                self.disarm()
             latest = ends["m5"][indices["m5"] - 1] if indices["m5"] else None
             if latest is not None and stamp - latest >= TF_SECONDS["m5"]:
                 latest = None
@@ -452,30 +480,39 @@ class Radar:
                     reasons = self.m1(cut[tf], market, deriv)
                 if veto or (emit_after is not None and stamp < emit_after):
                     continue
+                last_signal = {"m1": self.last_m1, "m15": self.last_m15}.get(tf)
+                cooldown = 60 * COOLDOWNS[tf]
+                if last_signal is not None and stamp - last_signal < cooldown:
+                    continue
                 reasons = {kind: details for kind, details in reasons.items()
-                           if (tf, kind) not in self.last_type
-                           or (tf == "m1" and self.armed_at is not None
-                               and self.last_type[tf, kind] < self.armed_at)
-                           or stamp - self.last_type[tf, kind] >= (
-                               300 if tf == "m1" and kind == "REPULSION" else 60 * COOLDOWNS[tf])}
-                if tf == "m1" and self.last_m1 is not None:
-                    elapsed = stamp - self.last_m1
-                    reasons = {kind: details for kind, details in reasons.items()
-                               if elapsed >= (300 if kind == "REPULSION" else 600)}
+                           if (tf, kind) not in self.last_type or stamp - self.last_type[tf, kind] >= cooldown}
                 if list(reasons) == ["VELOCITE"] and max(map(abs, reasons["VELOCITE"].values())) < 9:
                     reasons.clear()
                 if not reasons or not self.has_budget(tf, now.date()):
                     continue
-                if tf in {"m15", "m5"} and liquid:
+                side = gap_slope(cut[tf], tf) if tf in {"m15", "m5"} else None
+                if tf == "m15" and reasons.get("INCURVATION"):
+                    for turn in reasons["INCURVATION"]:
+                        changes = turn["changes"]
+                        currency = turn["currency"]
+                        if currency == "gbp" and "gbp" in changes:
+                            side = sign(changes["gbp"][1] - changes["gbp"][0])
+                            break
+                        if currency == "usd" and "usd" in changes:
+                            side = -sign(changes["usd"][1] - changes["usd"][0])
+                            break
+                if tf in {"m15", "m5"} and liquid and side:
                     self.armed_until = stamp + 35 * 60
-                record = self.record(tf, now, tail[-1], cut, deriv, blocks, market, reasons)
+                    self.armed_side = side
+                record = self.record(tf, now, tail[-1], cut, deriv, blocks, market, reasons, events)
                 self.remember(record)
                 yield record
 
-    def record(self, tf, now, bar, cut, deriv, blocks, market, reasons):
+    def record(self, tf, now, bar, cut, deriv, blocks, market, reasons, events=()):
         v = {key: pair[0] for key, pair in deriv.items()}
         a = {key: pair[1] for key, pair in deriv.items()}
         context = {key.upper(): gap(cut[key][-1]) if cut[key] else None for key in ("h4", "h1", "m30")}
+        hygiene = news.hygiene_tags(now, events)
         return {
             "at_utc": now.isoformat(),
             "bar_open_utc": utc(bar["ts_utc"]).isoformat(),
@@ -493,7 +530,10 @@ class Radar:
             "price": bar["close"],
             "context_gaps": context,
             "armed_until_utc": utc(self.armed_until).isoformat() if self.armed_until is not None else None,
-            "hygiene_tags": ["CREUX MI-LONDRES"] if 10 <= now.hour < 12 else [],
+            "armed_side": self.armed_side,
+            "sum8_warn": bar.get("sum8_warn", False),
+            "hygiene_tags": list(hygiene),
+            "echo_tier1_age_minutes": hygiene.get("ECHO_TIER1", []),
         }
 
 
@@ -504,14 +544,16 @@ def telegram(record):
               "BASCULE_DUO": "Croisement GBP/USD", "VOLUME_VWAP": "Contact volume",
               "CROISEMENT": "Croisement GBP/USD", "REPULSION": "Répulsion GBP/USD",
               "VELOCITE": "Pic de vélocité"}
-    local = datetime.fromisoformat(record["at_utc"]).astimezone(zone("Europe/Paris"))
+    local = news.paris_time(datetime.fromisoformat(record["at_utc"]))
     details = record["details"]
     title = " · ".join(labels[kind] for kind in record["types"])
     if details.get("BASCULE_DUO", {}).get("gbp_usd_jpy"):
         title += " + JPY"
-    tags = "".join(f" [{tag}]" for tag in record["hygiene_tags"])
+    hygiene = {tag: record.get("echo_tier1_age_minutes", []) if tag == "ECHO_TIER1" else True
+               for tag in record["hygiene_tags"]}
+    tags = "".join(f" [{tag}]" for tag in news.format_hygiene_tags(hygiene))
     lines = [f"🔔 BALISE {record['tf']} · {local:%H:%M} Paris · {title}{tags}"]
-    facts = []
+    facts = ["sum8_warn"] if record.get("sum8_warn") else []
     for item in details.get("INCURVATION", []):
         facts.append(" / ".join(f"{key.upper()} {pair[0]:.1f}→{pair[1]:.1f}"
                                 for key, pair in item["changes"].items()))
@@ -539,7 +581,7 @@ def telegram(record):
             break
     lines.append("🧭 " + " · ".join(filter(None, levels)))
     until = record["armed_until_utc"]
-    wake = datetime.fromisoformat(until).astimezone(zone("Europe/Paris")) if until else None
+    wake = news.paris_time(datetime.fromisoformat(until)) if until else None
     lines.append((f"👀 Éveil M1 jusqu’à {wake:%H:%M} Paris · " if wake else "") + record["mode"])
     return "\n".join(lines)
 

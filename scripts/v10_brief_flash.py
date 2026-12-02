@@ -24,8 +24,9 @@ if str(ROOT) not in sys.path:
 
 from core.v10 import v10_db_lens as lens
 from core.v10.v10_htf_walls import CLEARANCE_PIPS, PIP, HTFWalls
+from core.v10 import v10_radar_balises as radar_rules
 from core.v10.v10_radar_balises import DEFAULT_DAILY_CAP
-from scripts.v10_cockpit_pack import EXPORT_DIR, deduplicate_bars
+from scripts.v10_cockpit_pack import EXPORT_DIR
 from scripts import v10_news_ledger as news
 
 UTC = timezone.utc
@@ -40,57 +41,12 @@ SESSIONS = (
     (420, 600, "LONDRES (Fiable)", "🌅 LONDRES"),
     (600, 720, "MI-LONDRES (TickVol prudent)", "⏳ MI-LONDRES (vol prudent)"),
     (720, 945, "OVERLAP NY (Créneau roi)", "🔥 OVERLAP NY"),
-    (945, 965, "VETO WMR FIX", "⛔ VETO WMR FIX"),
-    (965, 1260, "FIN NY (Liquidité décroissante)", "🌆 FIN NY"),
-    (1260, 1380, "VETO ROLLOVER", "⛔ VETO ROLLOVER"),
+    (945, 1260, "FIN NY (Liquidité décroissante)", "🌆 FIN NY"),
 )
 
 
 def load_bars(conn, tf, end, *, radar=False):
-    """Applique l'horloge du cockpit et conserve les prix si le SDI est invalide."""
-    query = lens._closed_projection(conn, tf)
-    if query is None:
-        return []
-    start = end - lens.HISTORY_DAYS[tf] * 86400
-    broker_margin = 10800 if radar else 7200
-    records = conn.execute(query + " AND bar_time BETWEEN ? AND ?", (lens.SYMBOL, start, end + broker_margin))
-    duration = lens.TF_SECONDS[tf]
-    candidates = []
-    for record in records:
-        row = dict(record)
-        raw = lens.epoch(row["bar_time"])
-        if raw is None or raw <= 0:
-            continue
-        created = lens.epoch(row.get("created_at"))
-        if radar:
-            stamp, shifted = lens.normalize_stamp(
-                int(raw), duration, row.get("bar_time_utc"),
-                created if created is not None else lens.epoch(row.get("created_ts")),
-                row.get("fatman_version"),
-            )
-        else:
-            shifted = row.get("bar_time_utc") is not None or (
-                created is not None and raw + duration > created + 120
-            )
-            stamp = int(raw) - 7200 * shifted
-        if start <= stamp and stamp + duration <= end:
-            candidates.append(dict(row, _tf=tf, ts_utc=stamp, is_gmt2=int(shifted)))
-
-    bars = []
-    currencies = () if tf == "w1" else lens.CURRENCIES
-    if radar and tf in {"m1", "m5"}:
-        currencies = ("gbp", "usd")
-    for row in deduplicate_bars(candidates):
-        forces = {c: row.get(f"f_{c}") for c in currencies}
-        bar = lens.make_bar(dict(row, bar_time_utc=row["ts_utc"], forces=forces), tf, live=True)
-        if bar is not None:
-            bar["is_gmt2"] = row["is_gmt2"]
-            if radar and tf == "m5":
-                jpy = row.get("f_jpy")
-                if lens._numeric(jpy) and 0 <= jpy <= 100:
-                    bar["radar_jpy"] = jpy
-            bars.append(bar)
-    return bars
+    return lens.load_bars(conn, tf, end - lens.HISTORY_DAYS[tf] * 86400, end)
 
 
 def last(bars):
@@ -189,7 +145,7 @@ def range_pips(bar):
 
 
 def rollover(stamp):
-    return 21 * 3600 <= stamp % 86400 < 23 * 3600
+    return radar_rules.in_rollover(datetime.fromtimestamp(stamp, UTC))
 
 
 class VolumeWeight(NamedTuple):
@@ -243,7 +199,7 @@ def volume_lines(weight):
     vwap, sigma, poc, vol_z = weight
     band = UNAVAILABLE if sigma is None else f"{vwap - sigma:.5f}–{vwap + sigma:.5f}"
     z = UNAVAILABLE if vol_z is None else f"{vol_z:+.1f}σ"
-    report = (f"Volume UTC · VWAP jour M5 {fmt(vwap, '.5f')} (±1σ {band})"
+    report = (f"Volume UTC · VWAP jour M5 hors rollover {fmt(vwap, '.5f')} (±1σ {band})"
               f" · POC M1 {fmt(poc, '.5f')} · VolZ M5 {z}")
     compact_vwap = UNAVAILABLE if vwap is None else f"{vwap:.5f} (±{sigma / PIP:.1f}p)"
     telegram = f"📊 VWAP {compact_vwap} · POC {fmt(poc, '.5f')} · VolZ {z}"
@@ -385,7 +341,7 @@ def macro_context(now):
         scope = "CORE" if news.resolve_scope(event) == "core_pair" else "BASKET"
         title = " ".join(str(event["title"]).split())
         events.append((stamp, scope, currency.upper(), title))
-    alerts = sorted((event for event in events if abs(now - event[0]) <= timedelta(minutes=5)),
+    alerts = sorted((event for event in events if news.is_immediate(now, event[0])),
                     key=lambda event: abs(now - event[0]))
     windows = news.inject_fixed_windows(now) + news.inject_fixed_windows(now + timedelta(days=1))
     active = next((w for w in windows if news.parse_event_time(w["event_utc"]) <= now
@@ -441,7 +397,9 @@ def build_report(bars, now):
                   fmt(diff(forces, "eur", "gbp"), "+.1f"), fmt(diff(change, "gbp", "usd"), "+.3f"))
         widths = (7, 8, 7, 4, 4, 4, 5, 5, 11)
         columns = " | ".join(f"{value:>{width}}" for value, width in zip(values, widths))
-        lines.append(f"{tf.upper():<3} | {stamp:>11} | {columns}")
+        quality = bar.get("sdi_quality")
+        suffix = f" · {quality}" if quality and quality != "ok" else ""
+        lines.append(f"{tf.upper():<3} | {stamp:>11} | {columns}{suffix}")
         if tf in BASKET_TFS:
             basket_available |= len(change) == len(lens.CURRENCIES)
             pole = basket_pole(change)
@@ -473,11 +431,35 @@ def build_report(bars, now):
     weight = volume_weight(bars, now)
     volume_line, mobile_volume = volume_lines(weight)
     calendar = macro_context(now)
+    active = calendar[3]
+    if active:
+        fixed_label = active["title"].replace("_", " ")
+        session = f"VETO {fixed_label}"
+        mobile_session = f"⛔ {session}"
+        lines[1] = session
+    close_utc = datetime.fromtimestamp(last(bars["m1"])["bar_end_ts"], UTC) if bars["m1"] else now
+    tags = news.hygiene_tags(close_utc, [item[0] for item in calendar[1]])
+    tag_text = " · ".join(news.format_hygiene_tags(tags))
+    m5 = last(bars["m5"])
+    m5_at = datetime.fromtimestamp(m5["bar_end_ts"], UTC) if m5 else now
+    if now - m5_at >= timedelta(minutes=5):
+        m5, m5_at = {}, now
+    vwaps = radar_rules.anchored_vwaps(bars["m5"] if m5 else [], m5_at)
+    anchors = " · ".join(f"{key.upper()} {fmt(vwaps[key], '.5f')} (ancre {vwaps[key + '_anchor_utc'][11:16]} UTC)"
+                         for key in ("vwap_ldn", "vwap_ny"))
+    market = radar_rules.effort(bars["m5"] if m5 else [])
+    if market["regime"] == "VIDE_DE_CARNET":
+        regime += f" · VIDE_DE_CARNET (SIR_rel {market['sir_rel']:.2f} · VolZ {market['volz']:.2f})"
     macro, alert, veto = macro_lines(now, calendar)
     lines.extend(["", "Cascade · OBSERVATION_ONLY", glue_line, cascade_line, "",
                   "Panier · E_max et pôle dominant", " · ".join(basket[:3]), " · ".join(basket[3:]),
                   coalition_line, "",
-                  micro, regime, volume_line, "", macro, alert, veto])
+                  micro, regime, volume_line, anchors, "", macro, alert, veto])
+    if tag_text:
+        lines.append(tag_text)
+    mobile_volume += f" · {anchors}" + (f" · {tag_text}" if tag_text else "")
+    if market["regime"] == "VIDE_DE_CARNET":
+        mobile_volume += f" · VIDE_DE_CARNET · SIR_rel {market['sir_rel']:.2f} · VolZ {market['volz']:.2f}"
     telegram = build_telegram(bars, now, mobile_session, db_alert, latest, changes,
                               cascade, ages[0], basket_available, ghosts, effort, calendar,
                               weight.vwap, mobile_volume)
@@ -814,19 +796,13 @@ class RadarWatch:
                             valid_today.append(line)
                 existing = b"\n".join(valid_today)
                 if last is not None:
-                    start = max(start, last + 60)
-                    if engine.armed_until and (end >= engine.armed_until or any(
-                        self.module.hygiene(self.module.utc(stamp), events)
-                        for stamp in range(last + 60, end + 1, 60)
-                    )):
-                        engine.armed_until = None
-                        engine.armed_at = None
-            # Un créneau de veto à l'instant de publication prime sur une clôture antérieure.
+                    start = min(end, last + 60) if last < end else last + 60
+            # Rattraper l'état M5 sans republier les minutes antérieures au démarrage.
             blocked = self.module.hygiene(slot, events)
-            emitted = list(engine.scan(bars, start, end, events, emit_after=end + 60 if blocked else start))
+            emit_after = end + 60 if blocked else end if self.cursor is None else start
+            emitted = list(engine.scan(bars, start, end, events, emit_after=emit_after))
             if blocked:
-                engine.armed_until = None
-                engine.armed_at = None
+                engine.disarm()
             if emitted:
                 lines = "".join(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n"
                                 for record in emitted)

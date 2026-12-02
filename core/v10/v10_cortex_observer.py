@@ -265,7 +265,7 @@ class ObserverContext:
     macro_tag: Optional[str] = None                       # "TIER1", "WMR_FIX", "ROLLOVER", or None
 
     # Core metrics
-    g_u: float = 0.0              # GBP - USD force delta
+    g_u: Optional[float] = None              # GBP - USD force delta
     e_g: Optional[float] = None              # EUR - GBP force delta
     sum8: Optional[float] = None             # sum of 8 currency forces
     tick_volume: int = 0
@@ -294,7 +294,12 @@ class ObserverContext:
     observer_version: str = "v2.0.0"
 
     sum8_out_of_range: bool = False
+    sum8_warn: bool = False
+    sdi_quality: str = "ok"
     spread_points: Optional[float] = None
+    bar_open: Optional[float] = None
+    bar_high: Optional[float] = None
+    bar_low: Optional[float] = None
 
     def to_json(self) -> str:
         return json.dumps(
@@ -606,7 +611,7 @@ class CortexObserver:
 
     def bootstrap_from_closed_db(self, db_path: str | Path) -> dict[str, int]:
         """Replay bounded closed history into causal state, without live counters or output."""
-        from core.v10.v10_db_lens import closed_predicate, epoch, normalize_stamp
+        from core.v10.v10_db_lens import closed_predicate, epoch, normalize_stamp, sdi_quality
 
         path = Path(db_path)
         if not path.is_file():
@@ -645,7 +650,7 @@ class CortexObserver:
                 lower = max(1, now - span)
                 limit = min(250000, 2 * (span // duration + 2))
                 selected = [f'"{c}"' for c in ("bar_time", "close", *force_columns)]
-                extra = ("created_at", "bar_time_utc", "fatman_version", "warmup_ok")
+                extra = ("created_at", "bar_time_utc", "fatman_version", "warmup_ok", "bar_close_time")
                 selected.extend(f'"{c}"' if c in columns else "NULL" for c in extra)
                 creation = "created_ts" if "created_ts" in columns else "created_at"
                 selected.append(f'"{creation}"' if creation in columns else "NULL")
@@ -654,25 +659,26 @@ class CortexObserver:
                 order = "bar_time DESC" if closed_tables[table] else "bar_time DESC, rowid DESC"
                 projection = ", ".join(selected)
                 closed_only = closed_predicate(columns)
-                check_sum = tf not in {"m1", "m5"}
                 for symbol in sorted(self.symbols):
                     best = {}
                     cursor = conn.execute(
                         f'SELECT {tie_column}, {projection} FROM "{table}" WHERE symbol=? AND bar_time>=? AND bar_time<=? '
                         f'{closed_only} ORDER BY {order} LIMIT ?', (symbol, lower, now + 10800, limit))
-                    for tie, raw_stamp, close, *samples, created_at, marker, version, warmup, creation_time in cursor:
+                    for tie, raw_stamp, close, *samples, created_at, marker, version, warmup, raw_close, creation_time in cursor:
                         if self._stop_event.is_set():
                             return {}
                         if not valid_bar_time(raw_stamp) or not finite_number(close) or close <= 0:
                             continue
-                        stamp, is_legacy = normalize_stamp(raw_stamp, duration, marker, epoch(creation_time), version)
-                        created = epoch(created_at) if created_at is not None else epoch(creation_time)
-                        if tf == "w1" and str(warmup).lower() in {"0", "false"}:
+                        clock = normalize_stamp(raw_stamp, duration, marker, epoch(creation_time), version, raw_close)
+                        if clock is None:
                             continue
+                        stamp, is_legacy = clock
+                        created = epoch(created_at) if created_at is not None else epoch(creation_time)
                         if stamp < lower or stamp + duration > now:
                             continue
                         values = self._values(dict(zip(CURRENCIES, samples)))
-                        if values is None or (check_sum and not 350 <= math.fsum(values.values()) <= 450):
+                        quality, _ = sdi_quality(tf, values or {}, warmup)
+                        if values is None or quality not in {"ok", "sum8_warn"}:
                             continue
                         priority = (is_legacy, -(created if created is not None else float("-inf")), -tie)
                         if stamp not in best or priority < best[stamp][0]:
@@ -857,7 +863,7 @@ class CortexObserver:
     def process_closed_bar(
         self, symbol: str, tf: str, bar_time: int, bar_close: float,
         forces: Dict[str, Any], tick_volume: int = 0, fatman_version: str = "",
-        spread_points: Optional[float] = None,
+        spread_points: Optional[float] = None, *, warmup_ok=None,
     ) -> Optional[ObserverContext]:
         """Classify against prior closed bars, then add the current sample."""
         with self._lock:
@@ -865,10 +871,11 @@ class CortexObserver:
                 return None
             return self._process_closed_bar(
                 symbol, tf, bar_time, bar_close, forces, tick_volume, fatman_version, spread_points,
+                warmup_ok=warmup_ok,
             )
 
     def _process_closed_bar(self, symbol, tf, bar_time, bar_close, forces, tick_volume, fatman_version,
-                            spread_points=None, *, bootstrap=False, update_tails=True):
+                            spread_points=None, *, bootstrap=False, update_tails=True, warmup_ok=None, ohl=()):
         if not isinstance(symbol, str) or not isinstance(tf, str):
             if not bootstrap:
                 self._count("closed_bars_received")
@@ -905,7 +912,35 @@ class CortexObserver:
         previous_time = self.last_bar_time.get(key, 0)
         if bar_time <= previous_time:
             return None
+        from core.v10.v10_db_lens import message_warmup, sdi_quality
+
         values = forces if bootstrap else self._values(forces)
+        warm = message_warmup({"warmup_ok": warmup_ok, "forces": forces})
+        quality, basket_sum = ("ok", None) if bootstrap else sdi_quality(tf, values or {}, warm)
+        if spread_points is not None:
+            if finite_number(spread_points) and spread_points >= 0:
+                spread_points = round(float(spread_points), 2)
+            else:
+                spread_points = None
+                now = time.monotonic()
+                if now >= self._next_spread_warning:
+                    logging.warning("Observer spread_points invalide (%s %s)", symbol, tf)
+                    self._next_spread_warning = now + 60
+
+        prices = {f"bar_{name}": float(value) for name, value in ohl
+                  if finite_number(value) and value > 0}
+        if quality not in {"ok", "sum8_warn"}:
+            self.last_bar_time[key] = bar_time
+            self.last_forces.pop(key, None)
+            if tf in self.tail_persistence.get(symbol, {}):
+                self.tail_persistence[symbol][tf].update(dict.fromkeys(LEVEL_CURRENCIES, 0))
+            ctx = ObserverContext(
+                timestamp=datetime.now(timezone.utc).isoformat(), symbol=symbol, timeframe=tf,
+                bar_time=bar_time, bar_close=float(bar_close), tick_volume=int(tick_volume),
+                fatman_version=fatman_version, sdi_quality=quality, spread_points=spread_points,
+                macro_tag=self.macro_cache.get_macro_tag(bar_time), **prices,
+            )
+            return self._write_context(ctx, key)
         if values is None:
             if not bootstrap:
                 self._count("errors", key)
@@ -924,7 +959,7 @@ class CortexObserver:
 
         deltas = {}
         velocity_extreme = None
-        if previous_time and 2 * (bar_time - previous_time) <= 3 * tf_seconds:
+        if key in self.last_forces and 2 * (bar_time - previous_time) <= 3 * tf_seconds:
             last = self.last_forces[key]
             deltas = {c: values[c] - last[c] for c in LEVEL_CURRENCIES}
             deltas["gu"] = deltas["gbp"] - deltas["usd"]
@@ -951,29 +986,20 @@ class CortexObserver:
         if bootstrap:
             return None
 
-        if spread_points is not None:
-            if finite_number(spread_points) and spread_points >= 0:
-                spread_points = round(float(spread_points), 2)
-            else:
-                spread_points = None
-                now = time.monotonic()
-                if now >= self._next_spread_warning:
-                    logging.warning("Observer spread_points invalide (%s %s)", symbol, tf)
-                    self._next_spread_warning = now + 60
-
         velocity_active = velocity_extreme and any(status in {"high", "low"} for status in velocity_extreme.values())
-        if not (dynamic or domino or basket or velocity_active):
+        if not (dynamic or domino or basket or velocity_active or quality == "sum8_warn"):
             return None
 
         macro_tag = self.macro_cache.get_macro_tag(bar_time)
-        sum8 = math.fsum(values.values()) if multi else None
+        sum8 = basket_sum
         ctx = ObserverContext(
             timestamp=datetime.now(timezone.utc).isoformat(),
             symbol=symbol, timeframe=tf, bar_time=bar_time, bar_close=float(bar_close),
             dynamic_extreme=dynamic, domino_oceanic=domino, basket_node=basket,
             macro_tag=macro_tag, g_u=round(values["gbp"] - values["usd"], 1),
             e_g=round(values["eur"] - values["gbp"], 1) if multi else None,
-            sum8=sum8, sum8_out_of_range=sum8 is not None and not 350 <= sum8 <= 450,
+            sum8=sum8, sum8_out_of_range=quality == "sum8_warn",
+            sum8_warn=quality == "sum8_warn", sdi_quality=quality,
             tick_volume=int(tick_volume), fatman_version=fatman_version, spread_points=spread_points,
             basket_dispersion_all=compute_basket_dispersion(values) if multi else None,
             basket_dispersion_ex_usd=compute_basket_dispersion(values, exclude_usd=True) if multi else None,
@@ -981,8 +1007,11 @@ class CortexObserver:
             ilr_balances=compute_ilr_balances(values, self.config.ilr_eps) if multi else None,
             quantile_mode=mode, hour_utc=utc.hour, market_hour_slot=slot,
             velocity_extreme=velocity_extreme, level_tail_persistence={c: abs(n) for c, n in tails.items()},
-            epps_filtered=tf in self.epps_filter_tfs,
+            epps_filtered=tf in self.epps_filter_tfs, **prices,
         )
+        return self._write_context(ctx, key)
+
+    def _write_context(self, ctx, key):
         try:
             self.writer.write(ctx.to_json())
         except (ValueError, TypeError, OSError):
@@ -991,8 +1020,9 @@ class CortexObserver:
             return None
 
         self._count("contexts_logged", key)
-        for field, event in (("dynamic_extreme_count", dynamic), ("domino_oceanic_count", domino),
-                             ("basket_node_count", basket), ("macro_tag_hits", macro_tag)):
+        for field, event in (("dynamic_extreme_count", ctx.dynamic_extreme),
+                             ("domino_oceanic_count", ctx.domino_oceanic),
+                             ("basket_node_count", ctx.basket_node), ("macro_tag_hits", ctx.macro_tag)):
             if event:
                 self._count(field, key)
         return ctx
@@ -1027,7 +1057,8 @@ class CortexObserver:
             return self._process_closed_bar(
                 data.get("symbol"), parts[1], data.get("bar_time"), data.get("close"),
                 data.get("forces"), data.get("tick_volume", 0), data.get("fatman_version", ""),
-                data.get("spread_points"),
+                data.get("spread_points"), warmup_ok=data.get("warmup_ok"),
+                ohl=((name, data.get(name)) for name in ("open", "high", "low")),
             )
 
     def get_stats(self) -> Dict[str, Any]:

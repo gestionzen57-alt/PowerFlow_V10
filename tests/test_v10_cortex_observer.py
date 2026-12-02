@@ -322,12 +322,24 @@ def test_history_bounded_deque(observer):
 # TESTS: CONTEXT DETECTION
 # ──────────────────────────────────────────────────────────────────────────────
 
+@pytest.fixture(autouse=True)
+def ready_direct_samples(monkeypatch):
+    # The numerical tests supply synthetic, already warmed indicator samples.
+    process = CortexObserver.process_closed_bar
+
+    def process_ready(self, *args, **kwargs):
+        kwargs.setdefault("warmup_ok", 1)
+        return process(self, *args, **kwargs)
+
+    monkeypatch.setattr(CortexObserver, "process_closed_bar", process_ready)
+
+
 def create_forces(base: float = 50.0, spread: float = 10.0) -> dict[str, dict[str, float]]:
     """Create forces dict with controllable spread."""
     # Spread currencies around base
     offsets = [-3, -2, -1, 0, 1, 2, 3, 4]  # 8 currencies
     currencies = ["usd", "eur", "gbp", "jpy", "cad", "chf", "aud", "nzd"]
-    return {c: {"value": base + o * spread / 4} for c, o in zip(currencies, offsets)}
+    return {c: {"value": base + o * spread / 4, "warmup_ok": True} for c, o in zip(currencies, offsets)}
 
 
 def test_dynamic_extreme_detection(observer):
@@ -1188,13 +1200,13 @@ def test_normalization_whitelist_and_dedup(observer):
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), -0.01, 100.01, "50", None, True])
-def test_bad_forces_atomic_rejection(observer, bad):
+def test_invalid_forces_keep_price_and_neutralize_sdi(observer, bad):
     forces = create_forces()
     forces["nzd"]["value"] = bad
-    observer.process_closed_bar("GBPUSD", "m15", 1800000000, 1.3, forces)
+    ctx = observer.process_closed_bar("GBPUSD", "m15", 1800000000, 1.3, forces, 120)
+    assert ctx.sdi_quality == "invalid_sdi" and ctx.sum8 is None and ctx.g_u is None
+    assert ctx.bar_close == 1.3 and ctx.tick_volume == 120
     assert not observer.force_history
-    assert not observer.last_bar_time
-    assert observer.stats["errors"] == 1
 
 
 @pytest.mark.parametrize("field", ["bar_close", "g_u", "sum8", "tick_volume"])
@@ -1212,12 +1224,12 @@ def test_context_nested_invalid_number():
         ctx.to_json()
 
 
-@pytest.mark.parametrize("tf", ["m15", "m30", "h1", "h4", "d1", "w1"])
+@pytest.mark.parametrize("tf", ["m15", "m30", "h1", "h4", "d1"])
 def test_sum8_is_logged_without_filter(observer, tf):
     forces = {c: {"value": 99.123} for c in observer.CURRENCIES}
     ctx = observer.process_closed_bar("GBPUSD", tf, 1800000000, 1.3, forces)
     assert ctx.sum8 == pytest.approx(8 * 99.123)
-    assert ctx.sum8_out_of_range
+    assert ctx.sum8_out_of_range and ctx.sum8_warn
     assert json.loads(ctx.to_json())["sum8"] == ctx.sum8
 
 
@@ -1536,7 +1548,7 @@ class TestCortexLiveIntegration:
             async def run():
                 for symbol, tf, value in [("GBPUSD", "m1", 20), ("GBPUSD", "h1", 80), ("EURUSD", "m1", 30)]:
                     data = {"symbol": symbol, "bar_time": 1800000000, "close": 1.3,
-                            "forces": {c: {"value": value} for c in cortex.observer.CURRENCIES}}
+                            "warmup_ok": 1, "forces": {c: {"value": value} for c in cortex.observer.CURRENCIES}}
                     payload = json.dumps(data).encode()
                     await cortex._process_message(f"forming.{tf}", payload)
                     assert tf not in cortex.observer.force_history.get(symbol, {})
@@ -1628,16 +1640,16 @@ def _bootstrap_db(tmp_path, rows_by_tf, *, name="closed.db", without_rowid=False
         for tf, rows in rows_by_tf.items():
             conn.execute(f"CREATE TABLE closed_{tf} (symbol TEXT, bar_time INTEGER, close REAL, "
                          + ", ".join(f"f_{c} REAL" for c in CortexObserver.CURRENCIES)
-                         + ", created_at TEXT, bar_time_utc INTEGER"
+                         + ", created_at TEXT, bar_time_utc INTEGER, warmup_ok INTEGER"
                          + (", PRIMARY KEY (symbol, bar_time)) WITHOUT ROWID" if without_rowid else ")"))
-            conn.executemany(f"INSERT INTO closed_{tf} VALUES ({','.join('?' for _ in range(13))})", rows)
+            conn.executemany(f"INSERT INTO closed_{tf} VALUES ({','.join('?' for _ in range(14))})", rows)
     return path
 
 
-def _bootstrap_row(stamp, gbp=50, usd=50, *, others=50, created=None, marker=None, symbol="GBPUSD", close=1.3):
+def _bootstrap_row(stamp, gbp=50, usd=50, *, others=50, created=None, marker=None, symbol="GBPUSD", close=1.3, warmup=1):
     forces = {c: others for c in CortexObserver.CURRENCIES}
     forces.update(gbp=gbp, usd=usd)
-    return (symbol, stamp, close, *forces.values(), created, marker)
+    return (symbol, stamp, close, *forces.values(), created, marker, warmup)
 
 
 @pytest.mark.parametrize("tf", ["h4", "h1", "m15", "m5", "m1"])
@@ -1723,10 +1735,10 @@ def test_bootstrap_normalization_dedup_validation_and_bounds(tmp_path, monkeypat
     try:
         counts = obs.bootstrap_from_closed_db(path)
         for tf in rows:
-            assert counts[tf] == (3 if tf in {"m5", "m1"} else 2)
+            assert counts[tf] == 3
             history = list(obs.force_history["GBPUSD"][tf]["gbp"])
-            assert history == ([51, 59, 80] if tf in {"m5", "m1"} else [51, 59])
-            assert obs.last_bar_time[("GBPUSD", tf)] == base + (2 if tf in {"m5", "m1"} else 1) * module.TF_SECONDS[tf]
+            assert history == [51, 59, 80]
+            assert obs.last_bar_time[("GBPUSD", tf)] == base + 2 * module.TF_SECONDS[tf]
         assert "EURUSD" not in obs.force_history
         assert obs.stats["errors"] == obs.stats["contexts_logged"] == 0
         assert not list(tmp_path.rglob("*.jsonl"))
@@ -1986,7 +1998,7 @@ def test_bootstrap_dedup_skips_corrupt_priority_and_uses_rowid(tmp_path, monkeyp
         _bootstrap_row(stamp, gbp=52, created=stamp + 901),
         _bootstrap_row(stamp, gbp=101, created=stamp + 902),
         _bootstrap_row(stamp, close=0, created=stamp + 903),
-        _bootstrap_row(stamp, others=90, created=stamp + 904),
+        _bootstrap_row(stamp, others=90, created=stamp + 904, warmup=0),
         _bootstrap_row(stamp + 900 + 10800, gbp=55, marker=stamp + 900),
         _bootstrap_row(stamp + 900, gbp=-1),
     ]})
@@ -2073,3 +2085,16 @@ def test_spread_points_propagation(observer, spread, expected):
 if __name__ == "__main__":
     logging.basicConfig(level=logging.DEBUG)
     raise SystemExit(pytest.main([__file__, "-v", "--tb=short"]))
+
+@pytest.mark.parametrize("warm,quality", [(0, "low_warmup"), (None, "unknown_warmup"), (1, "sum8_warn")])
+def test_bridge_m15_warmup_gate(observer, warm, quality):
+    payload = {"symbol": "GBPUSD", "bar_time": 1800000000, "close": 1.3, "tick_volume": 123,
+               "forces": dict.fromkeys(observer.CURRENCIES, 42), "open": 1.31, "high": 1.32, "low": 1.29}
+    if warm is not None:
+        payload["warmup_ok"] = warm
+    ctx = observer.process_message("closed.m15", payload)
+    assert ctx.sdi_quality == quality and ctx.tick_volume == 123 and ctx.bar_close == 1.3
+    assert (ctx.bar_open, ctx.bar_high, ctx.bar_low) == (1.31, 1.32, 1.29)
+    assert ctx.sum8 == (336 if warm == 1 else None)
+    assert ctx.sum8_warn is (warm == 1)
+    assert bool(observer.force_history) is (warm == 1)

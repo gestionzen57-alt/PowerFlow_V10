@@ -1,5 +1,9 @@
 # Journal de reprise · PowerFlow V10
 
+## 2 décembre 2026 — Contre-audit Radar Lot 1
+
+Correction de l'ordre désarmement/réarmement M5 et du sens INCURVATION M15. Replay sur `D:/Backup_V10/v10_closed_cold.db` en lecture seule, exporté vers `D:/Backup_V10/export_froid/radar_balises_2026-12-02.jsonl` : 16 balises ; 12:30 UTC M15 +1→-1, 12:35 UTC M5 nul→-1 jusqu'à 13:10 UTC, avec six effets d'état ultérieurs. Huit suites ciblées : 399 tests réussis, zéro échec. Modification locale des seuils de fraîcheur par TF intégrée ; routeur Telegram restauré à e89742d. Les rapports locaux et le Carnet restent hors publication.
+
 ## 2 décembre 2026 — Release Zone 1 · Balises Radar
 
 `core/v10/v10_radar_balises.py` fonctionne avec `observe_only=True`. La veille est activée à la demande via `scripts/v10_brief_flash.py --watch --enable-balises`. La recette a utilisé `python -m core.v10.v10_radar_balises --replay 2026-12-02 --out-dir D:/Backup_V10/export_froid` sur la copie froide en lecture seule.

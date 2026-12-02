@@ -19,18 +19,16 @@ import urllib.error
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 BACKUP_ROOT = Path("D:/Backup_V10")
 LEDGER_PATH = BACKUP_ROOT / "v10_news_ledger.json"
 
 # 8 devises majeures — rétrocompatible : GBP/USD/EUR étaient Tier-1 historiques
 TIER1_CURRENCIES = {"GBP", "USD", "EUR", "JPY", "CAD", "CHF", "AUD", "NZD"}
 TIER1_IMPACTS = {"High", "Holiday"}
-
-# Fenêtres fixes quotidiennes UTC
-FIXED_WINDOWS = [
-    {"title": "WMR_FIX", "start": "15:45", "end": "16:05", "currency": "USD", "impact": "High"},
-    {"title": "ROLLOVER", "start": "21:00", "end": "23:00", "currency": "USD", "impact": "High"},
-]
 
 # Sources économiques publiques
 ECONOMIC_SOURCES = [
@@ -134,19 +132,55 @@ def normalize_event(event: dict) -> dict | None:
     return normalized
 
 
+def fixed_windows(base_date):
+    from core.v10.v10_cortex_observer import LONDON, NEW_YORK, _market_time
+
+    if base_date.tzinfo is None:
+        base_date = base_date.replace(tzinfo=timezone.utc)
+    day = base_date.astimezone(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+    for title, zone, hours in (("WMR_FIX", LONDON, ((15, 45), (16, 5))),
+                               ("ROLLOVER", NEW_YORK, ((16, 0), (18, 0)))):
+        local = _market_time(day, zone)
+        yield title, *(local.replace(hour=h, minute=m).astimezone(timezone.utc) for h, m in hours)
+
+
+def is_immediate(now, event):
+    return abs(now - event) <= timedelta(minutes=5)
+
+
+def hygiene_tags(now, events=()):
+    now = now.astimezone(timezone.utc)
+    ages = [(now - event).total_seconds() / 60 for event in events]
+    echoes = sorted({age for age in ages if 5 < age <= 60})
+    tags = {}
+    if echoes:
+        tags["ECHO_TIER1"] = echoes
+    if 10 <= now.hour < 12:
+        tags["MI_LONDRES"] = True
+    if now.month == 12 and now.day >= 16:
+        tags["POST_15_DEC"] = True
+    last = now.date().replace(day=monthrange(now.year, now.month)[1])
+    while last.weekday() >= 5:
+        last -= timedelta(days=1)
+    if now.date() == last and now.hour >= 15:
+        tags["WMR_FIN_MOIS"] = True
+    return tags
+
+
+def format_hygiene_tags(tags):
+    return [f"{tag} ({', '.join(f'{age:g} min' for age in value)})" if tag == "ECHO_TIER1" else tag
+            for tag, value in tags.items()]
+
+
 def inject_fixed_windows(base_date: datetime) -> list[dict]:
-    """Injecte les fenêtres fixes WMR_FIX et ROLLOVER pour une date donnée."""
+    """Injecte le Fix de Londres et le rollover de New York."""
     windows = []
-    for fw in FIXED_WINDOWS:
-        start_h, start_m = map(int, fw["start"].split(":"))
-        end_h, end_m = map(int, fw["end"].split(":"))
-        start_dt = base_date.replace(hour=start_h, minute=start_m, second=0, microsecond=0, tzinfo=timezone.utc)
-        end_dt = base_date.replace(hour=end_h, minute=end_m, second=0, microsecond=0, tzinfo=timezone.utc)
+    for title, start_dt, end_dt in fixed_windows(base_date):
         event = {
             "event_utc": start_dt.isoformat().replace("+00:00", "Z"),
-            "currency": fw["currency"],
-            "title": fw["title"],
-            "impact": fw["impact"],
+            "currency": "USD",
+            "title": title,
+            "impact": "High",
             "actual": "",
             "forecast": "",
             "previous": "",
@@ -214,17 +248,16 @@ def sync_ledger() -> int:
             existing_keys.add(key)
             new_count += 1
 
-    # Fenêtres fixes pour chaque jour de la semaine (lundi à vendredi)
-    for day_offset in range(5):  # 0=lundi ... 4=vendredi
-        day = week_start + timedelta(days=day_offset)
-        for fw in inject_fixed_windows(day):
-            key = (fw["event_utc"], fw["currency"], fw["title"])
-            if key not in existing_keys:
-                existing.append(fw)
-                existing_keys.add(key)
-                new_count += 1
+    # Remplacer les anciennes fenêtres de cette semaine par les horaires canoniques.
+    fixed = [fw for offset in range(5) for fw in inject_fixed_windows(week_start + timedelta(days=offset))]
+    def current_fixed(event):
+        return (event.get("source") == "fixed_window"
+                and week_start <= parse_event_time(event["event_utc"]) < week_start + timedelta(days=5))
 
-    if new_count or backfilled:
+    previous_fixed = [event for event in existing if current_fixed(event)]
+    new_count += sum(entry not in previous_fixed for entry in fixed)
+    if new_count or backfilled or previous_fixed != fixed:
+        existing = [event for event in existing if not current_fixed(event)] + fixed
         existing.sort(key=lambda event: parse_event_time(event["event_utc"]))
         save_ledger(existing)
     print(f"[NewsLedger] Sync OK — {new_count} nouveaux, {backfilled} scopes mis à jour, total {len(existing)}")
@@ -242,6 +275,9 @@ def format_date_block(date_str: str, ledger: list[dict] | None = None) -> str:
 
     start = target.replace(hour=0, minute=0, second=0, microsecond=0)
     end = start + timedelta(days=1)
+    ledger = [event for event in ledger if isinstance(event, dict) and event.get("source") != "fixed_window"]
+    ledger += inject_fixed_windows(start)
+    ledger.sort(key=lambda event: parse_event_time(event.get("event_utc")) or end)
     lines = [f"[MACRO & VETO] {start:%Y-%m-%d} UTC"]
     for event in ledger:
         if not isinstance(event, dict):
@@ -261,8 +297,12 @@ def format_date_block(date_str: str, ledger: list[dict] | None = None) -> str:
             f"  {utc_str} UTC ({paris_str}) | {event.get('currency', '')} | "
             f"{event.get('title', '')} [{event.get('impact', '')}]{fixed_label} {scope_label}"
         )
-    if len(lines) == 1:
-        return f"[MACRO & VETO] {start:%Y-%m-%d} — Aucun événement Tier-1 / fenêtre fixe"
+    midday_tags = hygiene_tags(start + timedelta(hours=10))
+    if "POST_15_DEC" in midday_tags:
+        lines.append("  POST_15_DEC · vigilance / calibration séparée")
+    if "WMR_FIN_MOIS" in hygiene_tags(start + timedelta(hours=15)):
+        lines.append("  15:00 UTC · WMR_FIN_MOIS")
+    lines.append("  10:00–12:00 UTC · MI_LONDRES")
     return "\n".join(lines)
 
 

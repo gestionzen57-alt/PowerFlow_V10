@@ -1,5 +1,9 @@
 # STATE.md — PowerFlow V10 État Système (2026-11-30)
 
+## 2026-12-02 — Contre-audit Radar Lot 1
+
+Deux corrections d'armement : INCURVATION M15 prend le sens de la devise qui s'incurve ; BASCULE_DUO M5 désarme l'ancien sens avant de réarmer le nouveau. Replay froid du 02/12 : 16 balises, contre 16 dans l'audit ; à 12:30 UTC, M15 passe de +1 à -1, et à 12:35 UTC, M5 passe d'une fenêtre nulle à -1 jusqu'à 13:10 UTC. Les conséquences d'état concernent six balises ultérieures. Validation ciblée : 399 tests réussis, zéro échec. Seuils de fraîcheur par TF intégrés ; routeur Telegram revenu à e89742d. R9/R10 et processus live inchangés.
+
 ## 2026-12-02 — Release Zone 1 · Balises Radar
 
 `core/v10/v10_radar_balises.py` observe les clôtures GBPUSD avec `observe_only=True`. Le Brief Flash active la veille Radar avec `--watch --enable-balises`. Le mode `--replay YYYY-MM-DD` lit la copie froide SQLite en lecture seule et exporte un JSONL sans Telegram.
