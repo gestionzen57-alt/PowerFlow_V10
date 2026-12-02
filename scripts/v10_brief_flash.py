@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import sqlite3
 import sys
 import time
 from collections import Counter
+from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from statistics import mean, median, pstdev
@@ -21,6 +24,7 @@ if str(ROOT) not in sys.path:
 
 from core.v10 import v10_db_lens as lens
 from core.v10.v10_htf_walls import CLEARANCE_PIPS, PIP, HTFWalls
+from core.v10.v10_radar_balises import DEFAULT_DAILY_CAP
 from scripts.v10_cockpit_pack import EXPORT_DIR, deduplicate_bars
 from scripts import v10_news_ledger as news
 
@@ -42,13 +46,14 @@ SESSIONS = (
 )
 
 
-def load_bars(conn, tf, end):
+def load_bars(conn, tf, end, *, radar=False):
     """Applique l'horloge du cockpit et conserve les prix si le SDI est invalide."""
     query = lens._closed_projection(conn, tf)
     if query is None:
         return []
     start = end - lens.HISTORY_DAYS[tf] * 86400
-    records = conn.execute(query + " AND bar_time BETWEEN ? AND ?", (lens.SYMBOL, start, end + 7200))
+    broker_margin = 10800 if radar else 7200
+    records = conn.execute(query + " AND bar_time BETWEEN ? AND ?", (lens.SYMBOL, start, end + broker_margin))
     duration = lens.TF_SECONDS[tf]
     candidates = []
     for record in records:
@@ -57,19 +62,33 @@ def load_bars(conn, tf, end):
         if raw is None or raw <= 0:
             continue
         created = lens.epoch(row.get("created_at"))
-        shifted = row.get("bar_time_utc") is not None or (
-            created is not None and raw + duration > created + 120
-        )
-        stamp = int(raw) - 7200 * shifted
+        if radar:
+            stamp, shifted = lens.normalize_stamp(
+                int(raw), duration, row.get("bar_time_utc"),
+                created if created is not None else lens.epoch(row.get("created_ts")),
+                row.get("fatman_version"),
+            )
+        else:
+            shifted = row.get("bar_time_utc") is not None or (
+                created is not None and raw + duration > created + 120
+            )
+            stamp = int(raw) - 7200 * shifted
         if start <= stamp and stamp + duration <= end:
             candidates.append(dict(row, _tf=tf, ts_utc=stamp, is_gmt2=int(shifted)))
 
     bars = []
+    currencies = () if tf == "w1" else lens.CURRENCIES
+    if radar and tf in {"m1", "m5"}:
+        currencies = ("gbp", "usd")
     for row in deduplicate_bars(candidates):
-        forces = {} if tf == "w1" else {c: row.get(f"f_{c}") for c in lens.CURRENCIES}
+        forces = {c: row.get(f"f_{c}") for c in currencies}
         bar = lens.make_bar(dict(row, bar_time_utc=row["ts_utc"], forces=forces), tf, live=True)
         if bar is not None:
             bar["is_gmt2"] = row["is_gmt2"]
+            if radar and tf == "m5":
+                jpy = row.get("f_jpy")
+                if lens._numeric(jpy) and 0 <= jpy <= 100:
+                    bar["radar_jpy"] = jpy
             bars.append(bar)
     return bars
 
@@ -713,7 +732,130 @@ def watch_slot(paris, interval):
     return refresh, notify, notice
 
 
+@contextmanager
+def radar_journal_lock(directory):
+    """Un seul veilleur Radar peut faire évoluer le journal à la fois."""
+    directory = directory.resolve()
+    if lens.in_data_dir(directory):
+        raise ValueError("Écriture interdite dans data/")
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "radar_balises.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def radar_events():
+    return [stamp for event in news.load_ledger() if event.get("source") != "fixed_window"
+            and isinstance(event.get("currency"), str) and isinstance(event.get("impact"), str)
+            and news.is_tier1_event(event)
+            and (stamp := news.parse_event_time(event.get("event_utc", ""))) is not None]
+
+
+class RadarWatch:
+    def __init__(self, daily_cap, directory):
+        from core.v10 import v10_radar_balises as radar
+
+        self.module = radar
+        self.engine = radar.Radar(daily_cap)
+        self.directory = directory
+        self.cursor = None
+
+    def journal(self, day):
+        return self.directory / f"radar_balises_{day.isoformat()}.jsonl"
+
+    def cycle(self, slot):
+        # La minute précédente laisse au Bridge le temps de publier la clôture.
+        close = slot - timedelta(minutes=1)
+        end = int(close.timestamp())
+        # Une clôture M5 manquée reste à traiter lors du rattrapage.
+        if (self.cursor is not None and self.engine.armed_until is None and close.minute % 5 != 0
+                and self.cursor // 300 == end // 300):
+            self.cursor = end
+            return 0
+        try:
+            with lens.cold_connection(SOURCE_DB) as conn:
+                bars = {tf: load_bars(conn, tf, end, radar=True)
+                        for tf in self.module.RADAR_TFS}
+            events = radar_events()
+            engine = deepcopy(self.engine)
+            start = end if self.cursor is None else self.cursor + 60
+            journal = self.journal(close.date())
+            existing = journal.read_bytes() if journal.exists() else b""
+            if self.cursor is None:
+                list(engine.scan(bars, end - 3 * 3600, end - 60, events, emit_after=end))
+                yesterday = self.journal(close.date() - timedelta(days=1))
+                prior = yesterday.read_bytes() if yesterday.exists() else b""
+                last = None
+                valid_today = []
+                for path, content in ((yesterday, prior), (journal, existing)):
+                    for number, line in enumerate(content.split(b"\n"), 1):
+                        if not line.strip():
+                            continue
+                        try:
+                            decoded = line.decode("utf-8")
+                            record = json.loads(decoded)
+                            stamp = int(datetime.fromisoformat(record["at_utc"]).timestamp())
+                            if last is not None and stamp < last:
+                                raise ValueError("Ordre des balises invalide")
+                            engine.remember(record)
+                        except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError):
+                            print(f"Radar : ligne ignorée ({path.name}:{number}).", file=sys.stderr)
+                            continue
+                        last = stamp
+                        if path == journal:
+                            valid_today.append(line)
+                existing = b"\n".join(valid_today)
+                if last is not None:
+                    start = max(start, last + 60)
+                    if engine.armed_until and (end >= engine.armed_until or any(
+                        self.module.hygiene(self.module.utc(stamp), events)
+                        for stamp in range(last + 60, end + 1, 60)
+                    )):
+                        engine.armed_until = None
+                        engine.armed_at = None
+            # Un créneau de veto à l'instant de publication prime sur une clôture antérieure.
+            blocked = self.module.hygiene(slot, events)
+            emitted = list(engine.scan(bars, start, end, events, emit_after=end + 60 if blocked else start))
+            if blocked:
+                engine.armed_until = None
+                engine.armed_at = None
+            if emitted:
+                lines = "".join(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n"
+                                for record in emitted)
+                if existing and not existing.endswith(b"\n"):
+                    existing += b"\n"
+                atomic_write(journal, existing.decode("utf-8", errors="replace") + lines)
+            self.engine = engine
+            self.cursor = end
+        except (OSError, sqlite3.Error, ValueError):
+            print("Cycle Radar indisponible.", file=sys.stderr)
+            return 1
+        for record in emitted:
+            if not send_flash(self.module.telegram(record)):
+                print("Envoi Telegram Radar indisponible.", file=sys.stderr)
+        return 0
+
+
 def watch(args):
+    if not getattr(args, "enable_balises", False):
+        return watch_loop(args)
+    try:
+        with radar_journal_lock(args.out_dir):
+            return watch_loop(args, RadarWatch(args.balises_daily_cap, args.out_dir))
+    except (OSError, ValueError, KeyError):
+        print("Veille Radar indisponible (journal ou fuseau horaire).", file=sys.stderr)
+        return 1
+
+
+def watch_loop(args, radar=None):
     last_slot = None
     try:
         while True:
@@ -723,10 +865,16 @@ def watch(args):
             if args.once:
                 if paris.weekday() >= 5:
                     return 0
-                return run_cycle(args, notify=notify, notice=notice)
-            if (refresh or notify) and (last_slot is None or slot > last_slot):
+                result = run_cycle(args, notify=notify, notice=notice)
+                radar_result = radar.cycle(slot) if radar is not None else 0
+                return result or radar_result
+            radar_due = radar is not None and paris.weekday() < 5
+            if (refresh or notify or radar_due) and (last_slot is None or slot > last_slot):
                 last_slot = slot
-                run_cycle(args, refresh=refresh, notify=notify, notice=notice)
+                if refresh or notify:
+                    run_cycle(args, refresh=refresh, notify=notify, notice=notice)
+                if radar_due:
+                    radar.cycle(slot)
             next_minute = slot + timedelta(minutes=1)
             time.sleep(max(0, (next_minute - datetime.now(UTC)).total_seconds()))
     except KeyboardInterrupt:
@@ -742,11 +890,17 @@ def main(argv=None):
     parser.add_argument("--watch", action="store_true", help="Actualise la fiche et publie aux créneaux Paris")
     parser.add_argument("--interval-min", type=int, default=15, help="Minutes entre deux actualisations en veille")
     parser.add_argument("--once", action="store_true", help="Exécute un seul cycle de veille en semaine")
+    parser.add_argument("--enable-balises", action="store_true", help="Active les balises Radar en veille")
+    parser.add_argument("--balises-daily-cap", type=int, default=DEFAULT_DAILY_CAP, help="Plafond Radar par jour UTC")
     args = parser.parse_args(argv)
     if args.interval_min < 1:
         parser.error("--interval-min doit être positif")
     if args.once and not args.watch:
         parser.error("--once nécessite --watch")
+    if args.enable_balises and not args.watch:
+        parser.error("--enable-balises nécessite --watch")
+    if args.balises_daily_cap < 1:
+        parser.error("--balises-daily-cap doit être positif")
     if args.watch and not args.dry_run:
         return watch(args)
     return run_cycle(args, notify=args.send_telegram)

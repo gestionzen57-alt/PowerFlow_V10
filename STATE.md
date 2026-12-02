@@ -1,5 +1,13 @@
 # STATE.md — PowerFlow V10 État Système (2026-11-30)
 
+## 2026-12-02 — Release Zone 1 · Balises Radar
+
+`core/v10/v10_radar_balises.py` observe les clôtures GBPUSD avec `observe_only=True`. Le Brief Flash active la veille Radar avec `--watch --enable-balises`. Le mode `--replay YYYY-MM-DD` lit la copie froide SQLite en lecture seule et exporte un JSONL sans Telegram.
+
+Le plafond est de 16 balises par jour UTC, dont au plus 4 pour H1/M30 et 6 pour M1. La moitié du budget est réservée aux M15/M5. Un nouvel armement ouvre une phase de confirmation M1 à partir de la minute suivante. La vélocité M1 seule exige 9 points par minute, avec confirmation par écart GBP/USD ou LDR.
+
+Recette du 2 décembre. **122 tests réussis**, **7 repères sur 7** dans le replay froid, 16 balises et zéro en Asie.
+
 ## 2026-12-02 — Release Brief Flash V10 · volume et veille
 
 `scripts/v10_brief_flash.py` affiche un support sous le prix en biais haussier et une résistance au-dessus en biais baissier sur la ligne `✘ SI`. La fiche et l’aperçu Telegram ajoutent le VWAP jour M5 ±1σ, le POC M1 et le VolZ M5 sur les clôtures du jour UTC hors rollover, lues sur une copie SQLite native en lecture seule.

@@ -1,5 +1,11 @@
 # Journal de reprise · PowerFlow V10
 
+## 2 décembre 2026 — Release Zone 1 · Balises Radar
+
+`core/v10/v10_radar_balises.py` fonctionne avec `observe_only=True`. La veille est activée à la demande via `scripts/v10_brief_flash.py --watch --enable-balises`. La recette a utilisé `python -m core.v10.v10_radar_balises --replay 2026-12-02 --out-dir D:/Backup_V10/export_froid` sur la copie froide en lecture seule.
+
+`pytest tests/test_v10_radar_balises.py tests/test_v10_brief_flash.py` a donné **122 tests réussis**. Le JSONL du 2 décembre contient 16 balises, zéro en Asie et les sept repères attendus. La confirmation M1 de 12 h 12 suit le réarmement M5 de 12 h 10. La réserve M15/M5 laisse une place au contact VWAP de 14 h 05. Heures de Paris.
+
 ## 2 décembre 2026 — Release Brief Flash V10
 
 Audit Tour de Contrôle validé pour `scripts/v10_brief_flash.py`. La ligne Telegram `✘ SI` utilise une invalidation structurelle du bon côté du prix. La fiche et Telegram affichent le VWAP jour M5 ±1σ, le POC M1 et le VolZ M5. Le mode `--watch` publie la fiche atomiquement après les clôtures M15 et envoie aux créneaux Paris via `sendMessage`. Aucun appel à `getUpdates`.
