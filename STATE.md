@@ -1,5 +1,11 @@
 # STATE.md — PowerFlow V10 État Système (2026-11-30)
 
+## 2026-12-02 — Brief Flash V10 · Telegram mobile
+
+Telegram affiche 8 lignes en observation seule. L’heure de Paris apparaît en premier, suivie du feu et de son motif, des forces par étage, des niveaux en pips, des deux scénarios conditionnels et du prochain veto. Le panier reste limité à M15 et au-dessus. Le duo M5/M1 sert à lire le prix et l’effort à court terme.
+
+Recette du 2 décembre à 13 h 09 Paris. 58 tests passés. La fiche de 34 lignes est identique octet pour octet sur la même copie SQLite. Les SHA-256 R9 et Risk Shield R10 concordent avant et après.
+
 ## 2026-12-02 — Brief Flash V10 · audit Tour de contrôle
 
 Le Brief Flash GBPUSD crée à chaque lancement une copie SQLite temporaire de `data/v10_closed.db` en lecture seule. La fiche signale un retard M1 supérieur à 5 minutes hors week-end et rollover UTC. Le badge HTF mesure les quatre niveaux W1/D1 clôturés. Le plus haut et le plus bas du jour restent affichés sur leur ligne.

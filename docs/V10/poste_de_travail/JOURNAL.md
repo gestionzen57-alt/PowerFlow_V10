@@ -1,5 +1,9 @@
 # Journal de reprise · PowerFlow V10
 
+## 2 décembre 2026, 13 h 09 Paris — Brief Flash Telegram mobile
+
+Le dry-run a produit 8 lignes Telegram et un feu jaune pour une amorce avec M1 à contre-sens. Le WMR Fix apparaît à 16 h 45 Paris. Les 58 tests ciblés couvrent les trois feux, les seuils, l’heure d’été et le rendu de la fiche. La fiche complète compte 34 lignes et sa comparaison sur la même copie SQLite est identique octet pour octet. Les empreintes R9 et Risk Shield R10 concordent. La recette a utilisé le mode observation seule, sans envoi Telegram ni intervention sur les processus live.
+
 ## 2 décembre 2026, 11 h 54 UTC — Audit Brief Flash V10
 
 Codex a appliqué les quatre constats dans le worktree `v10-brief-flash` sur la base `3c154ae`. Le repère intraday à 1,9 pip est resté distinct du mur HTF le plus proche à 22,7 pips. La fiche a qualifié le M30 de « CONTRE H4 (hors extrême) » et l’aperçu Telegram a affiché les écarts G-U de H4 à M5 et le statut du panier.

@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
 from tempfile import NamedTemporaryFile
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -25,16 +26,16 @@ UTC = timezone.utc
 SOURCE_DB = lens.SOURCE_DB
 TFS = ("d1", "h4", "h1", "m30", "m15", "m5", "m1")
 BASKET_TFS = TFS[:5]
-TELEGRAM_GAP_TFS = ("h4", "h1", "m30", "m15", "m5")
+TELEGRAM_GAP_TFS = ("h4", "h1", "m30", "m15")
 LATEST_NAME = "brief_flash_latest.txt"
 UNAVAILABLE = "—"
 SESSIONS = (
-    (420, 600, "LONDRES (Fiable)"),
-    (600, 720, "MI-LONDRES (TickVol prudent)"),
-    (720, 945, "OVERLAP NY (Créneau roi)"),
-    (945, 965, "VETO WMR FIX"),
-    (965, 1260, "FIN NY (Liquidité décroissante)"),
-    (1260, 1380, "VETO ROLLOVER"),
+    (420, 600, "LONDRES (Fiable)", "🌅 LONDRES"),
+    (600, 720, "MI-LONDRES (TickVol prudent)", "⏳ MI-LONDRES (vol prudent)"),
+    (720, 945, "OVERLAP NY (Créneau roi)", "🔥 OVERLAP NY"),
+    (945, 965, "VETO WMR FIX", "⛔ VETO WMR FIX"),
+    (965, 1260, "FIN NY (Liquidité décroissante)", "🌆 FIN NY"),
+    (1260, 1380, "VETO ROLLOVER", "⛔ VETO ROLLOVER"),
 )
 
 
@@ -193,10 +194,21 @@ def efficiency(bars):
     return abs(closes[-1] - closes[0]) / travel if travel else 0.0
 
 
-def microscope(bars):
+class M5Effort(NamedTuple):
+    bar: dict
+    sir: float | None
+    median_sir: float | None
+    relative_sir: float | None
+    relative_volume: float | None
+    relative_range: float | None
+    regime: str
+    efficiency: float | None
+
+
+def m5_effort(bars):
     eligible = [bar for bar in bars if not rollover(bar["ts_utc"])]
     if not eligible:
-        return "M5 hors rollover · données indisponibles", "Effort/Résultat indisponible"
+        return None
     current = eligible[-1]
     baseline = [bar for bar in eligible[:-1] if sir(bar) is not None][-20:]
     current_sir = sir(current)
@@ -221,11 +233,20 @@ def microscope(bars):
             regime = "COMPRESSION"
         else:
             regime = "NORMAL"
+    return M5Effort(current, current_sir, ref_sir, sir_rel, vol_rel, rng_rel, regime, efficiency(eligible))
+
+
+def microscope(bars, *, effort=None):
+    if effort is None:
+        effort = m5_effort(bars)
+    if effort is None:
+        return "M5 hors rollover · données indisponibles", "Effort/Résultat indisponible"
+    current, current_sir, ref_sir, sir_rel, vol_rel, rng_rel, regime, ker = effort
     close_time = datetime.fromtimestamp(current["bar_end_ts"], UTC)
     return (
         f"M5 hors rollover · clôture {close_time:%d/%m %H:%M} UTC · "
         f"SIR {fmt(current_sir)} / médiane 20 {fmt(ref_sir)} · sir_rel {fmt(sir_rel)}",
-        f"Effort/Résultat {regime} · vol_rel {fmt(vol_rel)} · rng_rel {fmt(rng_rel)} · KER(3) {fmt(efficiency(eligible))}",
+        f"Effort/Résultat {regime} · vol_rel {fmt(vol_rel)} · rng_rel {fmt(rng_rel)} · KER(3) {fmt(ker)}",
     )
 
 
@@ -233,16 +254,22 @@ def fmt(value, spec=".2f"):
     return UNAVAILABLE if value is None else format(value, spec)
 
 
+def price_levels(bars, now, tf):
+    ref = last(bars[tf])
+    if not ref:
+        return {}, {}
+    day_start = int(now.timestamp()) // 86400 * 86400
+    day_bars = [bar for bar in bars[tf] if bar["ts_utc"] >= day_start]
+    walls = HTFWalls({"w1": bars["w1"], "d1": bars["d1"], tf: day_bars})
+    return ref, walls.at(ref["bar_end_ts"], ref["close"])
+
+
 def wall_lines(bars, now):
     low_tf = max(("m1", "m5"), key=lambda tf: last(bars[tf]).get("bar_end_ts", 0))
-    ref = last(bars[low_tf])
+    ref, levels = price_levels(bars, now, low_tf)
     if not ref:
         return ["Murs HTF · clôture M1/M5 indisponible"]
     stamp, price = ref["bar_end_ts"], ref["close"]
-    day_start = int(now.timestamp()) // 86400 * 86400
-    day_bars = [bar for bar in bars[low_tf] if bar["ts_utc"] >= day_start]
-    walls = HTFWalls({"w1": bars["w1"], "d1": bars["d1"], low_tf: day_bars})
-    levels = walls.at(stamp, price)
     close_time = datetime.fromtimestamp(stamp, UTC)
     lines = [f"Murs HTF · clôture {low_tf.upper()} {close_time:%d/%m %H:%M} UTC à {price:.5f}"]
     distances = []
@@ -265,10 +292,9 @@ def wall_lines(bars, now):
     return lines
 
 
-def macro_lines(now):
+def macro_context(now):
     ledger = news.load_ledger()
     events = []
-    alerts = []
     for event in ledger:
         if event.get("source") == "fixed_window":
             continue
@@ -278,20 +304,30 @@ def macro_lines(now):
         stamp = news.parse_event_time(event["event_utc"])
         scope = "CORE" if news.resolve_scope(event) == "core_pair" else "BASKET"
         title = " ".join(str(event["title"]).split())
-        text = f"{stamp:%H:%M} [{scope}] {currency.upper()} {title}"
-        if stamp.date() == now.date():
-            events.append((stamp, text))
-        if abs(now - stamp) <= timedelta(minutes=5):
-            alerts.append((stamp, text))
-    day = " · ".join(text for _, text in sorted(events)) or (
-        "aucun événement Tier-1 inscrit" if ledger else "registre indisponible ou vide"
-    )
-    alert = ("ALERTE Tier-1 ±5 min · " + " · ".join(text for _, text in sorted(alerts))
-             if alerts else "Aucune alerte Tier-1 ±5 min" if ledger else "Alerte Tier-1 indisponible")
+        events.append((stamp, scope, currency.upper(), title))
+    alerts = sorted((event for event in events if abs(now - event[0]) <= timedelta(minutes=5)),
+                    key=lambda event: abs(now - event[0]))
     windows = news.inject_fixed_windows(now) + news.inject_fixed_windows(now + timedelta(days=1))
     active = next((w for w in windows if news.parse_event_time(w["event_utc"]) <= now
                    < news.parse_event_time(w["window_end_utc"])), None)
     upcoming = next(w for w in windows if news.parse_event_time(w["event_utc"]) > now)
+    return bool(ledger), events, alerts, active, upcoming
+
+
+def macro_lines(now, context=None):
+    ledger_available, events, alerts, active, upcoming = macro_context(now) if context is None else context
+
+    # La fiche classe par instant UTC puis par libellé, y compris à la même minute.
+    def ordered_labels(entries):
+        labels_by_time = [(stamp, f"{stamp:%H:%M} [{scope}] {currency} {title}")
+                          for stamp, scope, currency, title in entries]
+        return " · ".join(text for _, text in sorted(labels_by_time))
+
+    day = ordered_labels(event for event in events if event[0].date() == now.date()) or (
+        "aucun événement Tier-1 inscrit" if ledger_available else "registre indisponible ou vide"
+    )
+    alert = ("ALERTE Tier-1 ±5 min · " + ordered_labels(alerts)
+             if alerts else "Aucune alerte Tier-1 ±5 min" if ledger_available else "Alerte Tier-1 indisponible")
     begin = news.parse_event_time(upcoming["event_utc"])
     end = news.parse_event_time(upcoming["window_end_utc"])
     veto = f"Prochain veto fixe · {upcoming['title']} {begin:%d/%m %H:%M}–{end:%H:%M} UTC"
@@ -302,7 +338,8 @@ def macro_lines(now):
 
 def build_report(bars, now):
     minute = now.hour * 60 + now.minute
-    session = next((label for start, stop, label in SESSIONS if start <= minute < stop), "ASIE (Hors actif)")
+    session, mobile_session = next(((label, mobile) for start, stop, label, mobile in SESSIONS
+                                    if start <= minute < stop), ("ASIE (Hors actif)", "🌙 ASIE"))
     paris = news.paris_time(now)
     header = f"Brief Flash V10 · GBPUSD · {now:%Y-%m-%d %H:%M} UTC | {paris:%Y-%m-%d %H:%M} Paris"
     freshness, db_alert = database_freshness(last(bars["m1"]), now)
@@ -311,11 +348,12 @@ def build_report(bars, now):
              "TF  | Clôture UTC | Close   | Range(p) | TickVol | G    | U    | E    | G-U   | E-G   | dLogit(G-U)"]
     basket = []
     ghosts = []
+    changes = {}
     basket_available = False
     for tf in TFS:
         bar = last(bars[tf])
         forces = bar.get("forces", {})
-        change = logit_change(bars[tf], tf)
+        change = changes[tf] = logit_change(bars[tf], tf)
         stamp = datetime.fromtimestamp(bar["bar_end_ts"], UTC).strftime("%d/%m %H:%M") if bar else UNAVAILABLE
         values = (fmt(bar.get("close"), ".5f"), fmt(range_pips(bar), ".1f"),
                   fmt(bar.get("tick_volume"), ".0f"), fmt(forces.get("gbp"), ".1f"), fmt(forces.get("usd"), ".1f"),
@@ -334,7 +372,7 @@ def build_report(bars, now):
                 label = f"{tf.upper()} {currency.upper()} {percent:.1f}%"
                 if residual is not None:
                     label += f" FORCE FANTÔME (dLogit_GBP_ex_pole {residual:+.3f})"
-                    ghosts.append(f"{tf.upper()} {currency.upper()} {percent:.1f}%")
+                    ghosts.append(currency.upper())
                 basket.append(label)
     latest = {tf: last(bars[tf]).get("forces", {}) for tf in TFS}
     h1_gap = diff(latest["h1"], "gbp", "usd")
@@ -350,22 +388,158 @@ def build_report(bars, now):
     glue_line = f"Glu H1 {glue} · Extrême M30 {extreme_label} · Âge M30/M15 {ages_label}"
     cascade_line = f"M30 vs H4 · {cascade}"
     coalition_line = f"EUR-GBP · H1 {coalition(latest['h1'])} · M30 {coalition(latest['m30'])}"
-    micro, regime = microscope(bars["m5"])
-    macro, alert, veto = macro_lines(now)
+    effort = m5_effort(bars["m5"])
+    micro, regime = microscope(bars["m5"], effort=effort)
+    calendar = macro_context(now)
+    macro, alert, veto = macro_lines(now, calendar)
     lines.extend(["", "Cascade · OBSERVATION_ONLY", glue_line, cascade_line, "",
                   "Panier · E_max et pôle dominant", " · ".join(basket[:3]), " · ".join(basket[3:]),
                   coalition_line, "",
                   micro, regime, "", macro, alert, veto])
-    gap_line = "G-U · " + " / ".join(
-        f"{tf.upper()} {fmt(diff(latest[tf], 'gbp', 'usd'), '+.1f')}" for tf in TELEGRAM_GAP_TFS
-    )
-    telegram_basket = ("FORCE FANTÔME · " + " / ".join(ghosts) if ghosts
-                       else "Panier sain" if basket_available else "Panier indisponible")
-    telegram = [f"V10 GBPUSD · {now:%H:%M} UTC | {paris:%H:%M} Paris · {session}"]
+    telegram = build_telegram(bars, now, mobile_session, db_alert, latest, changes,
+                              cascade, ages[0], basket_available, ghosts, effort, calendar)
+    return "\n".join(lines) + "\n", telegram
+
+
+def telegram_light(session, veto, alerts, h1_gap, ghosts, cascade, nearest, volume, opposed):
+    if veto:
+        red = "Fix en cours" if veto["title"] == "WMR_FIX" else "Rollover en cours"
+    elif alerts:
+        red = f"Annonce majeure {alerts[0][2]} à ±5 min"
+    elif h1_gap is not None and abs(h1_gap) <= 5:
+        red = "Glu H1, GBP et USD au coude-à-coude"
+    elif session == "🌙 ASIE":
+        red = "Session Asie"
+    elif ghosts:
+        red = f"Force fantôme {', '.join(ghosts)}"
+    else:
+        red = None
+    if red:
+        return f"🔴 MAINS DANS LES POCHES — {red}"
+
+    if nearest is not None and nearest < CLEARANCE_PIPS:
+        reason = "Mur proche, guetter l’absorption M5/M1"
+    elif cascade == "SATURATION":
+        reason = "Saturation, guetter l’absorption M5/M1"
+    elif cascade in {"AMORCE", "RELAIS"}:
+        if opposed:
+            reason = f"{cascade.capitalize()}, {opposed} à contre-sens"
+        elif volume is not None and volume < 1:
+            reason = f"{cascade.capitalize()}, volume M5 faible"
+        elif h1_gap is None or nearest is None or volume is None:
+            reason = "Confirmation H1, niveaux ou volume manquants"
+        elif session in {"🌅 LONDRES", "🔥 OVERLAP NY"}:
+            return f"🟢 FENÊTRE OUVERTE — {cascade.capitalize()}, volume M5 présent et espace libre"
+        else:
+            reason = "Créneau prudent, surveiller la tenue du mouvement"
+    else:
+        reason = "Mouvement à confirmer"
+    return f"🟡 PRÉPARE / SURVEILLE — {reason}"
+
+
+def telegram_conditions(price, levels, direction, nearest, cascade):
+    if price is None or not levels:
+        return ("✅ SI les clôtures M5 et M1 convergent ➡️ mouvement à confirmer",
+                "❌ SI elles divergent ➡️ sens indécis")
+    walls = [level for key, level in levels.items() if key.startswith("prev_")]
+    if walls and nearest < CLEARANCE_PIPS:
+        pivot = min(walls, key=lambda level: abs(level - price))
+        side = "dessus" if pivot <= price else "dessous"
+        inverse = "dessous" if side == "dessus" else "dessus"
+        return (f"✅ SI M5 rejette {pivot:.5f} et M1 tient au-{side} ➡️ rejet confirmé",
+                f"❌ SI M5 clôture au-{inverse} de {pivot:.5f} ➡️ mur franchi")
+    if direction == 0:
+        return ("✅ SI M5 sort du range du jour et M1 tient ➡️ sortie confirmée",
+                "❌ SI M5 réintègre le range ➡️ retour à l’équilibre")
+    higher = direction > 0
+    side, inverse = ("dessus", "dessous") if higher else ("dessous", "dessus")
+    day_edge = levels.get("session_high" if higher else "session_low")
+    candidates = [level for level in (*walls, day_edge)
+                  if level is not None and (level - price) * direction >= 0]
+    pivot = min(candidates, key=lambda level: abs(level - price), default=price)
+    if cascade == "SATURATION":
+        return (f"✅ SI M5 rejette {pivot:.5f} et M1 suit ➡️ extension freinée",
+                f"❌ SI M5 clôture au-{side} de {pivot:.5f} et M1 tient ➡️ extension reprise")
+    trend = "hausse" if higher else "baisse"
+    return (f"✅ SI M5 franchit {pivot:.5f} et M1 tient ➡️ {trend} prolongée",
+            f"❌ SI M5 repasse au-{inverse} de {pivot:.5f} ➡️ poursuite démentie")
+
+
+def telegram_when(now, calendar):
+    ledger_available, events, alerts, _, upcoming = calendar
+    paris = news.paris_time(now)
+    today = sorted(event for event in events if news.paris_time(event[0]).date() == paris.date())
+    relevant = alerts[0] if alerts else None
+    if relevant is None and today:
+        relevant = next((event for event in today if event[0] >= now), today[-1])
+    if relevant:
+        stamp, _, currency, title = relevant
+        title = title if len(title) <= 36 else title[:35].rstrip() + "…"
+        label = "Annonce à ±5 min" if alerts else "Annonce du jour"
+        timing = f"{label} {currency} {title} à {news.paris_time(stamp):%H:%M} Paris"
+    else:
+        timing = "Aucune annonce majeure inscrite" if ledger_available else "Calendrier indisponible"
+    start = news.paris_time(news.parse_event_time(upcoming["event_utc"]))
+    day = "" if start.date() == paris.date() else f"{start:%d/%m} "
+    veto_name = upcoming["title"].replace("_", " ")
+    return f"⏰ QUAND · {timing} · ⛔ Prochain veto : {veto_name} {day}{start:%H:%M} Paris"
+
+
+def build_telegram(bars, now, session, db_alert, latest, changes,
+                   cascade, age, basket_available, ghosts, effort, calendar):
+    m1, levels = price_levels(bars, now, "m1")
+    price = m1.get("close")
+    nearest = levels.get("dist_mur_min_pips")
+    volume = effort.relative_volume if effort else None
+    regime = effort.regime if effort else "indisponible"
+    m5_label = {
+        "EXPANSION": "Expansion", "ABSORPTION": "Absorption",
+        "VIDE DE LIQUIDITÉ": "Vide liq.", "COMPRESSION": "Compression",
+        "NORMAL": "Respire",
+    }.get(regime, "indisponible")
+    gaps = {tf: diff(latest[tf], "gbp", "usd") for tf in TFS}
+    direction = sign(gaps["m30"] or 0)
+    opposed = "/".join(tf.upper() for tf in ("m5", "m1") if (gaps[tf] or 0) * direction < 0)
+    cascade = cascade.split(" (", 1)[0]
+    ghosts = tuple(dict.fromkeys(ghosts))
+    _, _, alerts, veto, _ = calendar
+    header = f"🇬🇧🇺🇸 GBP/USD · {news.paris_time(now):%H:%M} Paris ({now:%H:%M}U) · {session}"
     if db_alert:
-        telegram.append(db_alert)
-    telegram.extend([walls[0], gap_line, glue_line, cascade_line, telegram_basket, regime, alert, veto])
-    return "\n".join(lines) + "\n", "\n".join(telegram)
+        age_m1 = (now.timestamp() - m1["bar_end_ts"]) / 60
+        header += f" · ⚠️ DB FIGÉE (+{age_m1:.2f} min)"
+    light = telegram_light(session, veto, alerts, gaps["h1"], ghosts, cascade, nearest, volume, opposed)
+    floors = []
+    for tf in TELEGRAM_GAP_TFS:
+        delta = diff(changes[tf], "gbp", "usd")
+        arrow = {1: " ↗", -1: " ↘"}.get(sign(delta or 0), "") if tf != "m15" else ""
+        label = f"{tf.upper()} {fmt(gaps[tf], '+.1f')}{arrow}"
+        if tf == "m30":
+            label += f" ({cascade}{f' · {age} boug.' if age else ''})"
+        floors.append(label)
+    eu = {"Bloc uni": "Bloc EU uni", "Fracture": "Fracture EUR-GBP",
+          "Neutre": "Bloc EU neutre", "indisponible": "Bloc EU indisponible"}[coalition(latest["h1"])]
+    basket = (f"⚠️ Force fantôme {', '.join(ghosts)}" if ghosts
+              else "Panier sain" if basket_available else "Panier indisponible")
+    why = f"🧠 POURQUOI · {eu} · {basket} · M5 {m5_label}"
+
+    clearance = "Espace inconnu"
+    if nearest is not None:
+        clearance = ("⚠️ Mur HTF" if nearest < CLEARANCE_PIPS else "Espace libre") + f" {nearest:.1f}p"
+
+    def level_label(value):
+        if value is None:
+            return UNAVAILABLE
+        distance = round((value - price) / PIP, 8)
+        return f"{value:.5f} ({distance:+.1f}p)"
+
+    lows = [levels[key] for key in ("prev_d1_low", "prev_w1_low") if key in levels]
+    low = min(lows, key=lambda value: abs(value - price), default=None)
+    where = (f"🧱 OÙ ({fmt(price, '.5f')} · {clearance}) · Haut D1 {level_label(levels.get('prev_d1_high'))}"
+             f" | Bas D1/W1 {level_label(low)}"
+             f" | Jour {fmt(levels.get('session_low'), '.5f')}–{fmt(levels.get('session_high'), '.5f')}")
+    return "\n".join((header, light, "📊 " + " | ".join(floors), why, where,
+                      *telegram_conditions(price, levels, direction, nearest, cascade),
+                      telegram_when(now, calendar)))
 
 
 def atomic_write(path, content):

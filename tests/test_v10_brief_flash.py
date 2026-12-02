@@ -1,3 +1,5 @@
+import hashlib
+import json
 import re
 import sqlite3
 import sys
@@ -218,21 +220,117 @@ def test_alerte_fraicheur_m1(now, delay, expected):
         assert alert is None
 
 
-@pytest.mark.parametrize("ghost", [False, True])
-def test_telegram_mobile_avec_retard_et_panier(tmp_path, monkeypatch, ghost):
-    monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
+def mobile_bars(now=NOW, *, h1=60, m30=75, h4=30, m5=55, m1=55, volume=100,
+                close=1.301, wall_pips=10, ghost=False, delay=0, spread=10):
+    stamp = int(now.timestamp())
     bars = {tf: [] for tf in ("w1", *flash.TFS)}
-    for tf, gap in zip(flash.TELEGRAM_GAP_TFS, (-10, 0, 5, 10, 15)):
+    for tf, gbp in (("h4", h4), ("h1", h1), ("m30", m30), ("m15", 60)):
         duration = flash.lens.TF_SECONDS[tf]
-        bars[tf] = [bar(STAMP - duration, tf, gbp=50 + gap, jpy=85 if tf == "m15" and ghost else 50)]
-    bars["m15"].insert(0, bar(STAMP - 1800, "m15", gbp=60))
-    bars["m1"] = [bar(STAMP - 420, "m1")]
-    report, telegram = flash.build_report(bars, NOW)
-    assert "G-U · H4 -10.0 / H1 +0.0 / M30 +5.0 / M15 +10.0 / M5 +15.0" in telegram.splitlines()
-    assert ("FORCE FANTÔME · M15 JPY 87.5%" if ghost else "Panier sain") in telegram.splitlines()
-    assert "ALERTE DB FIGÉE (retard 6.00 min)" in report.splitlines()
-    assert "ALERTE DB FIGÉE (retard 6.00 min)" in telegram.splitlines()
-    assert len(report.splitlines()) <= 35 and len(telegram.splitlines()) <= 10
+        old_gbp = gbp + 1 if tf == "h4" else gbp - 1
+        if tf == "m15":
+            old_gbp = gbp
+        bars[tf] = [bar(stamp - 2 * duration, tf, gbp=old_gbp, eur=60),
+                    bar(stamp - duration, tf, gbp=gbp, eur=60,
+                        jpy=85 if tf == "m15" and ghost else 50)]
+    bars["d1"] = [bar(stamp - 90000, "d1", close=close + 30 * flash.PIP, spread=80)]
+    bars["w1"] = [bar(stamp - 608400, "w1", close=close + 50 * flash.PIP, spread=50 + wall_pips)]
+    bars["m5"] = [bar(stamp - 300 * i, "m5") for i in range(21, 1, -1)]
+    bars["m5"].append(bar(stamp - 300, "m5", gbp=m5, volume=volume, spread=spread))
+    bars["m1"] = [bar(stamp - 60 * (delay + 1), "m1", close=close, gbp=m1)]
+    return bars
+
+
+@pytest.mark.parametrize(("changes", "light", "motif"), [
+    ({}, "🟢", "Amorce"),
+    ({"h4": 70, "m30": 61}, "🟢", "Relais"),
+    ({"h4": 70}, "🟡", "Saturation"),
+    ({"wall_pips": 9.99}, "🟡", "Mur proche"),
+    ({"volume": 99.9}, "🟡", "volume M5 faible"),
+    ({"m5": 45}, "🟡", "M5 à contre-sens"),
+    ({"m1": 45}, "🟡", "M1 à contre-sens"),
+    ({"h1": 55, "wall_pips": 9}, "🔴", "Glu H1"),
+    ({"ghost": True}, "🔴", "Force fantôme JPY"),
+])
+def test_telegram_feux(tmp_path, monkeypatch, changes, light, motif):
+    monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
+    _, telegram = flash.build_report(mobile_bars(**changes), NOW)
+    posture = telegram.splitlines()[1]
+    assert posture.startswith(light) and motif in posture
+
+
+def test_telegram_mobile_et_fiche_inchangee(tmp_path, monkeypatch):
+    monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
+    report, telegram = flash.build_report(mobile_bars(delay=6), NOW)
+    lines = telegram.splitlines()
+    assert len(lines) == 8
+    assert lines[0] == "🇬🇧🇺🇸 GBP/USD · 13:00 Paris (12:00U) · 🔥 OVERLAP NY · ⚠️ DB FIGÉE (+6.00 min)"
+    assert lines[2] == "📊 H4 -20.0 ↘ | H1 +10.0 ↗ | M30 +25.0 ↗ (AMORCE · 2 boug.) | M15 +10.0"
+    assert lines[3] == "🧠 POURQUOI · Bloc EU uni · Panier sain · M5 Respire"
+    assert lines[4] == ("🧱 OÙ (1.30100 · Espace libre 10.0p) · Haut D1 1.30400 (+30.0p)"
+                        " | Bas D1/W1 1.30000 (-10.0p) | Jour 1.30000–1.30100")
+    assert "✅ SI M5 franchit 1.30100 et M1 tient" in lines[5]
+    assert "❌ SI M5 repasse au-dessous de 1.30100" in lines[6]
+    assert lines[7].endswith("⛔ Prochain veto : WMR FIX 16:45 Paris")
+    assert not any(term in telegram for term in ("KER", "dLogit", "vol_rel"))
+    assert len(report.splitlines()) <= 35
+    # Empreinte du rapport UTF-8 produit sur ces mêmes barres avant le changement Telegram.
+    assert hashlib.sha256(report.encode("utf-8")).hexdigest() == "056a798ebade3b4de48a8e90044a3cc179cb7a25e7668e9182d3d86a977d52ee"
+
+
+@pytest.mark.parametrize(("hour", "minute", "session", "light", "motif"), [
+    (6, 59, "🌙 ASIE", "🔴", "Session Asie"),
+    (7, 0, "🌅 LONDRES", "🟢", "Amorce"),
+    (10, 0, "⏳ MI-LONDRES (vol prudent)", "🟡", "Créneau prudent"),
+    (15, 45, "⛔ VETO WMR FIX", "🔴", "Fix en cours"),
+    (16, 5, "🌆 FIN NY", "🟡", "Créneau prudent"),
+    (21, 0, "⛔ VETO ROLLOVER", "🔴", "Rollover en cours"),
+])
+def test_telegram_sessions(tmp_path, monkeypatch, hour, minute, session, light, motif):
+    monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
+    now = NOW.replace(hour=hour, minute=minute)
+    _, telegram = flash.build_report(mobile_bars(now, delay=6), now)
+    header, posture, *_ = telegram.splitlines()
+    assert session in header
+    assert ("DB FIGÉE" in header) is (hour != 21)
+    assert posture.startswith(light) and motif in posture
+
+
+@pytest.mark.parametrize(("day", "delay", "flag"), [(2, 5, False), (2, 6, True), (5, 6, False), (6, 6, False)])
+def test_telegram_fraicheur_m1(tmp_path, monkeypatch, day, delay, flag):
+    monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
+    now = NOW.replace(day=day)
+    _, telegram = flash.build_report(mobile_bars(now, delay=delay), now)
+    assert ("DB FIGÉE" in telegram.splitlines()[0]) is flag
+
+
+@pytest.mark.parametrize(("spread", "volume", "label"), [
+    (12.5, 125, "Expansion"), (10, 160, "Absorption"), (12.5, 90, "Vide liq."),
+    (8, 80, "Compression"), (12.5, 100, "Respire"),
+])
+def test_telegram_effort_m5_sans_panier(tmp_path, monkeypatch, spread, volume, label):
+    monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
+    bars = mobile_bars(spread=spread, volume=volume)
+    bars["m5"][-1]["forces"]["jpy"] = 95
+    _, telegram = flash.build_report(bars, NOW)
+    assert f"Panier sain · M5 {label}" in telegram.splitlines()[3]
+
+
+def test_telegram_news_et_heure_paris_ete(tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger.json"
+    monkeypatch.setattr(flash.news, "LEDGER_PATH", ledger)
+    ledger.write_text('''[
+        {"event_utc":"2026-07-02T12:05:00Z","title":"Statistique britannique","currency":"GBP","impact":"High"}
+    ]''', encoding="utf-8")
+    now = NOW.replace(month=7)
+    _, telegram = flash.build_report(mobile_bars(now), now)
+    lines = telegram.splitlines()
+    assert "14:00 Paris (12:00U)" in lines[0]
+    assert lines[1] == "🔴 MAINS DANS LES POCHES — Annonce majeure GBP à ±5 min"
+    assert lines[7] == ("⏰ QUAND · Annonce à ±5 min GBP Statistique britannique à 14:05 Paris"
+                        " · ⛔ Prochain veto : WMR FIX 17:45 Paris")
+    earlier = now - timedelta(seconds=1)
+    _, telegram = flash.build_report(mobile_bars(earlier), earlier)
+    assert "Annonce à ±5 min" not in telegram
 
 
 def test_macro_du_jour_alerte_et_veto(tmp_path, monkeypatch):
@@ -255,7 +353,7 @@ def test_dry_run(cold_db, tmp_path, monkeypatch, capsys):
     assert flash.main(["--dry-run", "--send-telegram", "--out-dir", str(out), "--drive-dir", str(drive)]) == 0
     report, telegram = capsys.readouterr().out.split("\nAperçu Telegram\n")
     assert len(report.rstrip().splitlines()) <= 35
-    assert len(telegram.splitlines()) <= 10
+    assert len(telegram.splitlines()) == 8
     assert "OBSERVATION_ONLY" in report and "Paris" in report
     assert "Fraîcheur DB · retard M1 0.00 min" in report
     assert "M1  | 02/12 12:00 | 1.30100" in report
@@ -305,7 +403,7 @@ def test_telegram_opt_in_sans_fuite(cold_db, tmp_path, monkeypatch, capsys, capl
 
     def unavailable(request, *, timeout, context):
         assert token in request.full_url and chat in request.data.decode()
-        assert "V10 GBPUSD" in request.data.decode()
+        assert json.loads(request.data)["text"].startswith("🇬🇧🇺🇸 GBP/USD · 13:00 Paris")
         calls.append(timeout)
         raise urllib.error.URLError(f"{token} {chat}")
 
