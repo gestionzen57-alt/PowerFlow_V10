@@ -1,5 +1,11 @@
 # Journal de reprise · PowerFlow V10
 
+## 2 décembre 2026, 11 h 54 UTC — Audit Brief Flash V10
+
+Codex a appliqué les quatre constats dans le worktree `v10-brief-flash` sur la base `3c154ae`. Le repère intraday à 1,9 pip est resté distinct du mur HTF le plus proche à 22,7 pips. La fiche a qualifié le M30 de « CONTRE H4 (hors extrême) » et l’aperçu Telegram a affiché les écarts G-U de H4 à M5 et le statut du panier.
+
+`pytest tests/test_v10_brief_flash.py` a donné 34 tests réussis. `python scripts/v10_brief_flash.py --dry-run` a lu la copie native de la base live ouverte en lecture seule. La clôture M1 de 11 h 54 UTC avait 0,45 minute de retard. Les empreintes des trois fichiers R9 et du Risk Shield R10 concordent avant et après.
+
 ## 2 décembre 2026 — Release Lot 1 « Vérité & Santé »
 
 **Validation.** Suite ciblée : **284 passed**. Rejet des clôtures futures `> 120s`, TTL des vetos, tri déterministe des clôtures simultanées `H4 -> M1`, collisions UTC visibles et mode quantile `hourly_utc`/`global_fallback` dans le cockpit HTML. Health check SQLite en `mode=ro` et ledger news protégé.

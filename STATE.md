@@ -1,5 +1,13 @@
 # STATE.md — PowerFlow V10 État Système (2026-11-30)
 
+## 2026-12-02 — Brief Flash V10 · audit Tour de contrôle
+
+Le Brief Flash GBPUSD crée à chaque lancement une copie SQLite temporaire de `data/v10_closed.db` en lecture seule. La fiche signale un retard M1 supérieur à 5 minutes hors week-end et rollover UTC. Le badge HTF mesure les quatre niveaux W1/D1 clôturés. Le plus haut et le plus bas du jour restent affichés sur leur ligne.
+
+Le microscope M5 affiche le SIR relatif à sa médiane causale sur 20 barres. La cascade distingue un M30 opposé au H4 hors extrême. Telegram, sur demande, affiche les cinq écarts G-U et le statut du panier.
+
+Recette du 2 décembre à 11 h 54 UTC. 34 tests passés. La copie fraîche a donné 0,45 minute de retard M1, une fiche de 34 lignes et un aperçu Telegram de 9 lignes. Les trois SHA-256 R9 et celui du Risk Shield R10 ont été vérifiés.
+
 ## 2026-12-02 — Release Lot 1 « Vérité & Santé »
 
 Validation ciblée : **284 passed**. Le lot rejette les clôtures futures de plus de 120 s, applique le TTL des vetos et trie de façon déterministe les clôtures simultanées de H4 vers M1. Le cockpit HTML rend visibles les collisions UTC et le mode de quantile `hourly_utc` ou `global_fallback`. `v10_health_check.py` ouvre SQLite en `mode=ro` et le ledger news est protégé.
