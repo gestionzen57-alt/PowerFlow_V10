@@ -46,7 +46,22 @@ SESSIONS = (
 
 
 def load_bars(conn, tf, end, *, radar=False):
-    return lens.load_bars(conn, tf, end - lens.HISTORY_DAYS[tf] * 86400, end)
+    result = lens.load_bars(conn, tf, end - lens.HISTORY_DAYS[tf] * 86400, end)
+    if tf == "w1":
+        # W1 en chauffe : lecture brute seulement, jamais validée comme signal SDI.
+        columns = {row[1] for row in conn.execute('PRAGMA table_info("closed_w1")')}
+        if {"warmup_ok", *(f"f_{c}" for c in lens.CURRENCIES)} <= columns:
+            observed = {}
+            for row in conn.execute("SELECT * FROM closed_w1 WHERE symbol='GBPUSD'"):
+                raw = dict(row)
+                normalized = lens.make_bar(raw, "w1")
+                if normalized:
+                    observed[normalized["ts_utc"]] = raw
+            for bar in result:
+                if raw := observed.get(bar["ts_utc"]):
+                    bar["forces_observation"] = {c: raw.get(f"f_{c}") for c in lens.CURRENCIES}
+                    bar["warmup_ok_observation"] = raw["warmup_ok"]
+    return result
 
 
 def last(bars):
@@ -444,7 +459,8 @@ def build_report(bars, now):
     m5_at = datetime.fromtimestamp(m5["bar_end_ts"], UTC) if m5 else now
     if now - m5_at >= timedelta(minutes=5):
         m5, m5_at = {}, now
-    vwaps = radar_rules.anchored_vwaps(bars["m5"] if m5 else [], m5_at)
+    # Les ancres restent lisibles sur la dernière séance même si la DB est figée.
+    vwaps = radar_rules.anchored_vwaps(bars["m5"], now)
     anchors = " · ".join(f"{key.upper()} {fmt(vwaps[key], '.5f')} (ancre {vwaps[key + '_anchor_utc'][11:16]} UTC)"
                          for key in ("vwap_ldn", "vwap_ny"))
     market = radar_rules.effort(bars["m5"] if m5 else [])
@@ -455,6 +471,24 @@ def build_report(bars, now):
                   "Panier · E_max et pôle dominant", " · ".join(basket[:3]), " · ".join(basket[3:]),
                   coalition_line, "",
                   micro, regime, volume_line, anchors, "", macro, alert, veto])
+    context_tags = []
+    if cycle := radar_rules.cycle_d1(bars["d1"]):
+        context_tags.append("D1 " + "/".join(cycle))
+    if diagnostic := radar_rules.parallel_diagnostic(bars["m15"]):
+        context_tags.append("M15 " + diagnostic)
+    if radar_rules.staircase(bars["h4"], "h4"):
+        context_tags.append("H4 ESCALIER_HTF")
+    if radar_rules.staircase(bars["m5"], "m5"):
+        context_tags.append("M5 ESCALIER_M5")
+    if radar_rules.double_hump(bars["m5"]):
+        context_tags.append("M5 DOUBLE_BOSSE_DEGRESSIVE")
+    lines.append("Forces Pures · " + (" · ".join(context_tags) or "aucun état nouveau"))
+    w1 = last(bars["w1"])
+    if w1:
+        raw = w1.get("forces_observation", w1.get("forces", {}))
+        marker = "W1_WARMUP_LT_600" if w1.get("warmup_ok_observation") == 0 else "W1_OBSERVATION"
+        lines.append(marker + " · forces observées " +
+                     " ".join(f"{key.upper()} {fmt(raw.get(key), '.1f')}" for key in ("gbp", "usd", "eur")))
     if tag_text:
         lines.append(tag_text)
     mobile_volume += f" · {anchors}" + (f" · {tag_text}" if tag_text else "")
@@ -532,6 +566,8 @@ def telegram_conditions(bars, price, levels, direction, nearest, cascade, vwap):
         pivot = min(walls, key=lambda level: abs(level - price))
         side = "dessus" if pivot <= price else "dessous"
         inverse = "dessous" if side == "dessus" else "dessus"
+        if direction and (pivot - price) * direction < 0:
+            invalidation = f"❌ SI M5 clôture au-{inverse} de {pivot:.5f} (mur HTF) ➡️ biais invalidé"
         return (f"✅ SI M5 rejette {pivot:.5f} et M1 tient au-{side} ➡️ rejet confirmé",
                 invalidation or f"❌ SI M5 clôture au-{inverse} de {pivot:.5f} ➡️ mur franchi")
     if direction == 0:
@@ -623,9 +659,23 @@ def build_telegram(bars, now, session, db_alert, latest, changes,
     where = (f"🧱 OÙ ({fmt(price, '.5f')} · {clearance}) · Haut D1 {level_label(levels.get('prev_d1_high'))}"
              f" | Bas D1/W1 {level_label(low)}"
              f" | Jour {fmt(levels.get('session_low'), '.5f')}–{fmt(levels.get('session_high'), '.5f')}")
+    raw_w1 = last(bars["w1"]).get("forces_observation", last(bars["w1"]).get("forces", {}))
+    horizon = "🔬 Forces Pures W1→M1 · " + " | ".join(
+        f"{tf.upper()} G/U/E {fmt(raw_w1.get('gbp') if tf == 'w1' else latest[tf].get('gbp'), '.1f')}/"
+        f"{fmt(raw_w1.get('usd') if tf == 'w1' else latest[tf].get('usd'), '.1f')}/"
+        f"{fmt(raw_w1.get('eur') if tf == 'w1' else latest[tf].get('eur'), '.1f')}"
+        for tf in ("w1", *TFS))
+    tags = radar_rules.cycle_d1(bars["d1"])
+    diagnostic = radar_rules.parallel_diagnostic(bars["m15"])
+    if diagnostic:
+        tags.append(diagnostic)
+    if last(bars["w1"]):
+        tags.insert(0, "W1_WARMUP_LT_600" if last(bars["w1"]).get("warmup_ok_observation") == 0
+                    else "W1_OBSERVATION")
+    horizon += " · " + ("/".join(tags) if tags else "observation seule")
     return "\n".join((header, light, "📊 " + " | ".join(floors), why, where,
                       *telegram_conditions(bars, price, levels, direction, nearest, cascade, vwap),
-                      telegram_when(now, calendar), mobile_volume))
+                      telegram_when(now, calendar), mobile_volume, horizon))
 
 
 def atomic_write(path, content):

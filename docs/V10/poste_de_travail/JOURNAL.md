@@ -1,5 +1,11 @@
 # Journal de reprise · PowerFlow V10
 
+## 2 décembre 2026 — Release Radar Forces Pures
+
+Le moteur Radar lit W1/D1 → M1 en préservant l'identité de chaque TF. Les lectures W1 en chauffe restent marquées comme observations. `VOLUME_VWAP` et `ESCALIER_M5` servent au contexte ; l'armement repose sur les forces pures. Le correctif `❌ SI` place l'invalidation du bon côté du mur HTF. La lecture M30 distingue `AMORCE` et `SATURATION`, et `bloc_eu` H1 compare EUR et GBP à USD. Les exemples texte et Telegram dans `D:/Backup_V10/audit_forces_pures/` portent `VWAP_LDN 1.30211` et `VWAP_NY 1.30206`.
+
+Douze suites ciblées : **447 tests réussis, zéro échec** sur bases SQLite temporaires. Le cas Cortex Digest préexistant a été corrigé dans son test par `warmup_ok=1` sur H1. Empreintes R9/R10 vérifiées dans `D:/Projet/V10` ; Bridge PID 27180 et Cortex PID 13344 actifs sans redémarrage. Rapports JSON et Carnet locaux exclus du commit.
+
 ## 2 décembre 2026 — Contre-audit Radar Lot 1
 
 Correction de l'ordre désarmement/réarmement M5 et du sens INCURVATION M15. Replay sur `D:/Backup_V10/v10_closed_cold.db` en lecture seule, exporté vers `D:/Backup_V10/export_froid/radar_balises_2026-12-02.jsonl` : 16 balises ; 12:30 UTC M15 +1→-1, 12:35 UTC M5 nul→-1 jusqu'à 13:10 UTC, avec six effets d'état ultérieurs. Huit suites ciblées : 399 tests réussis, zéro échec. Modification locale des seuils de fraîcheur par TF intégrée ; routeur Telegram restauré à e89742d. Les rapports locaux et le Carnet restent hors publication.

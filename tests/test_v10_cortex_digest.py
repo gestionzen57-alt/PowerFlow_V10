@@ -356,7 +356,7 @@ def test_observer_jsonl_integration_rotation_and_resume(jsonl_dir, tmp_path, mon
 
     first = observer.CortexObserver(config)
     try:
-        assert first.process_closed_bar(SYMBOL, "h1", stamp, 1.30, forces, 100)
+        assert first.process_closed_bar(SYMBOL, "h1", stamp, 1.30, forces, 100, warmup_ok=1)
         assert log_m5(first, 1.30, 30)
     finally:
         first.stop()

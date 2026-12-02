@@ -185,7 +185,11 @@ def test_blocage_m5_sans_consommer_le_plafond(monkeypatch, regime, glu):
     engine = radar.Radar()
     engine.glu = glu
     result = list(engine.scan({"m1": m1, "m5": m5}, STAMP, STAMP + 60))
-    assert not result and not engine.counts and engine.armed_at is engine.armed_until is None
+    if glu:
+        assert not result and not engine.counts and engine.armed_at is engine.armed_until is None
+    else:
+        assert result[0]["tf"] == "M5" and result[0]["types"] == ["BASCULE_DUO"]
+        assert result[0]["regime"] == "VIDE_DE_CARNET"  # Contexte passif.
 
 
 def test_m5_bascule_sortie_recente_ou_m15():
@@ -218,7 +222,7 @@ def test_sir_causal_et_contact_vwap_intrabar():
     levels = dict(vwap_ldn=1.3008, vwap_ny=1.3009, vwap_day=None, poc_m1=None)
     reasons = radar.Radar().m5(
         [bar("m5", STAMP), current], {**market, **levels, "regime": "ABSORPTION"})
-    assert reasons["VOLUME_VWAP"]["contacts"] == ["VWAP_LDN"]
+    assert "VOLUME_VWAP" not in reasons
 
 
 def test_repulsion_et_refractaire_m1():
@@ -451,3 +455,73 @@ def test_m15_cooldown_crosses_types(monkeypatch):
     bars = [bar("m15", STAMP + i * 900, i) for i in range(-1, 3)]
     result = list(engine.scan({"m15": bars}, STAMP, STAMP + 1800))
     assert [row["types"] for row in result] == [["INCURVATION"], ["PINCEMENT_REPULSION"]]
+
+
+def test_diagnostics_forces_pures_et_reserve_ny():
+    parallel = [bar("m15", STAMP + i * 900, gbp=55 + i, usd=45 + i, eur=45 + i) for i in range(4)]
+    assert radar.parallel_diagnostic(parallel) == "CONGESTION_PARALLELE"
+    differential = [bar("m15", STAMP + i * 900, gap=0, gbp=60 - 4 * i,
+                        usd=70 - i) for i in range(4)]
+    assert radar.parallel_diagnostic(differential) == "CHUTE_DIFF"
+    engine = radar.Radar()
+    day = NOON.date()
+    engine.group_counts[day, "before_ny"] = 10
+    assert not engine.has_budget("m15", day, STAMP - 60)
+    assert engine.has_budget("m15", day, STAMP)
+
+
+def test_relation_m1_et_alerte_congestion():
+    engine = radar.Radar()
+    engine.armed_side = 1
+    engine.m15_context = {"CONGESTION_PARALLELE"}
+    m1 = m1_series(STAMP - 60, [2, -2])
+    cut = {tf: [] for tf in radar.CONTEXT_TFS}
+    cut["m1"] = m1
+    record = engine.record("m1", NOON, m1[-1], cut, {}, {},
+                           {"regime": None, "volz": None, "sir_rel": None},
+                           {"CROISEMENT": {}})
+    assert record["m1_relation"] == "REPLI_CONTRE"
+    assert "VOLUME_VWAP" not in record["types"]
+
+
+def test_escalier_m5_contexte_seul_et_renfort_bascule():
+    engine = radar.Radar()
+    alone = [bar("m5", STAMP + i * 300, gbp=value, usd=50)
+             for i, value in enumerate((80, 75, 70, 65))]
+    assert radar.staircase(alone, "m5")
+    assert engine.m5(alone, {"regime": None}) == {}
+    cross = [bar("m5", STAMP + i * 300, gbp=value, usd=50)
+             for i, value in enumerate((80, 70, 60, 40))]
+    reasons = engine.m5(cross, {"regime": None})
+    assert list(reasons) == ["BASCULE_DUO"]
+    assert reasons["BASCULE_DUO"]["escalier_m5"]
+
+
+def test_horizon_cascade_opposee_et_bloc_eu_codirectionnel():
+    cut = {tf: [] for tf in radar.CONTEXT_TFS}
+    cut["h4"] = [bar("h4", STAMP, gbp=35, usd=57)]
+    cut["m30"] = [bar("m30", STAMP, gbp=70, usd=35)]
+    cut["h1"] = [bar("h1", STAMP, gbp=59.1, usd=28.4, eur=64.5)]
+    result = radar.horizon_readings(cut)
+    assert result["M30"]["cascade"] == "AMORCE"
+    assert result["H1"]["bloc_eu"] == "UNI"
+    cut["h4"] = [bar("h4", STAMP, gbp=57, usd=35)]
+    assert radar.horizon_readings(cut)["M30"]["cascade"] == "SATURATION"
+    cut["m30"] = [bar("m30", STAMP, gbp=55, usd=40)]
+    assert radar.horizon_readings(cut)["M30"]["cascade"] == "RELAIS"
+    cut["h1"] = [bar("h1", STAMP, gbp=59.1, usd=28.4, eur=20)]
+    assert radar.horizon_readings(cut)["H1"]["bloc_eu"] == "FRACTURE"
+
+
+def test_priorite_m15_sur_m30_a_quota_presque_epuise(monkeypatch):
+    engine = radar.Radar()
+    stamp = STAMP + 3600
+    engine.group_counts[radar.utc(stamp).date(), "before_late"] = 12
+    monkeypatch.setattr(engine, "m15", lambda *args: ({"INCURVATION": {}, "COALITION": {}}, {}))
+    monkeypatch.setattr(engine, "ambient", lambda *args: {"PLIURE_M30": {}})
+    bars = {tf: [bar(tf, stamp - radar.TF_SECONDS[tf], 1), bar(tf, stamp, 2)]
+            for tf in ("m15", "m30")}
+    result = list(engine.scan(bars, stamp, stamp))
+    assert len(result) == 1
+    assert result[0]["tf"] == "M15"
+    assert result[0]["types"] == ["INCURVATION", "COALITION"]

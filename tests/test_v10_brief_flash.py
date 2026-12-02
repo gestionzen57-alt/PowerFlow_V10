@@ -261,7 +261,7 @@ def test_telegram_mobile_et_fiche(tmp_path, monkeypatch):
     monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
     report, telegram = flash.build_report(mobile_bars(delay=6), NOW)
     lines = telegram.splitlines()
-    assert len(lines) == 9
+    assert len(lines) == 10
     assert lines[0] == "🇬🇧🇺🇸 GBP/USD · 13:00 Paris (12:00U) · 🔥 OVERLAP NY · ⚠️ DB FIGÉE (+6.00 min)"
     assert lines[2] == "📊 H4 -20.0 ↘ | H1 +10.0 ↗ | M30 +25.0 ↗ (AMORCE · 2 boug.) | M15 +10.0"
     assert lines[3] == "🧠 POURQUOI · Bloc EU uni · Panier sain · M5 Respire"
@@ -271,7 +271,7 @@ def test_telegram_mobile_et_fiche(tmp_path, monkeypatch):
     assert "❌ SI M5 clôture au-dessous de 1.30067 (support VWAP jour)" in lines[6]
     assert lines[7].endswith("⛔ Prochain veto : WMR FIX 16:45 Paris")
     assert not any(term in telegram for term in ("KER", "dLogit", "vol_rel"))
-    assert len(report.splitlines()) <= 38
+    assert len(report.splitlines()) <= 40
     assert "📊 VWAP 1.30067 (±0.0p) · POC 1.30100 · VolZ —" in lines[8]
     assert "Volume UTC · VWAP jour M5 hors rollover 1.30067 (±1σ 1.30067–1.30067) · POC M1 1.30100 · VolZ M5 —" in report
 
@@ -414,7 +414,7 @@ def test_dry_run(cold_db, tmp_path, monkeypatch, capsys):
     assert flash.main(["--dry-run", "--send-telegram", "--out-dir", str(out), "--drive-dir", str(drive)]) == 0
     report, telegram = capsys.readouterr().out.split("\nAperçu Telegram\n")
     assert len(report.rstrip().splitlines()) <= 38
-    assert len(telegram.splitlines()) == 9
+    assert len(telegram.splitlines()) == 10
     assert "OBSERVATION_ONLY" in report and "Paris" in report
     assert "Fraîcheur DB · retard M1 0.00 min" in report
     assert "M1  | 02/12 12:00 | 1.30100" in report
@@ -524,7 +524,7 @@ def test_watch_once(cold_db, tmp_path, monkeypatch, capsys):
     out, drive = tmp_path / "out", tmp_path / "new-drive"
     assert flash.main(["--watch", "--once", "--interval-min", "15",
                        "--out-dir", str(out), "--drive-dir", str(drive)]) == 0
-    assert len(calls) == 1 and len(calls[0].splitlines()) == 9
+    assert len(calls) == 1 and len(calls[0].splitlines()) == 10
     assert "13:01 Paris" in calls[0]
     assert "Envoi Telegram indisponible." in capsys.readouterr().err
     latest = out / flash.LATEST_NAME
@@ -589,3 +589,28 @@ def test_m15_cold_price_and_sdi(tmp_path, warm, value, quality):
         assert brief["sum8"] == 336 and len(brief["forces"]) == 8 and "42.0" in line
     else:
         assert not brief["forces"] and brief["sum8"] is None
+
+
+def test_1801_sous_prev_d1_low_invalidation_au_dessus():
+    bars = {"m15": [], "h1": []}
+    levels = {"prev_d1_low": 1.30107, "session_low": 1.30007}
+    yes, no = flash.telegram_conditions(bars, 1.30038, levels, -1, 6.9,
+                                        "RELAIS", None)
+    assert "rejette 1.30107" in yes
+    assert "au-dessus de 1.30107" in no
+    assert "au-dessous de 1.30007" not in no
+
+
+def test_vwap_ldn_ny_reste_lisible_si_derniere_m5_ancienne(tmp_path, monkeypatch):
+    monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
+    now = datetime(2026, 12, 2, 17, 1, tzinfo=UTC)
+    day = int(now.replace(hour=0, minute=0).timestamp())
+    bars = {tf: [] for tf in ("w1", *flash.TFS)}
+    bars["m5"] = [bar(day + hour * 3600 + i * 300, "m5", close=1.301, spread=0)
+                  for hour in (7, 13) for i in range(12)]
+    bars["m1"] = [bar(day + 16 * 3600 + 9 * 60, "m1", close=1.30038)]
+    report, telegram = flash.build_report(bars, now)
+    assert "VWAP_LDN 1.30100" in report
+    assert "VWAP_NY 1.30100" in report
+    assert "VWAP_LDN 1.30100" in telegram
+    assert "VWAP_NY 1.30100" in telegram

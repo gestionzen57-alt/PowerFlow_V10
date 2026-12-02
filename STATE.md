@@ -1,5 +1,11 @@
 # STATE.md — PowerFlow V10 État Système (2026-11-30)
 
+## 2026-12-02 — Release Radar Forces Pures
+
+Le Radar lit les forces SDI propres à chaque TF de W1/D1 à M1, sans agrégation inter-TF. W1 en chauffe (<600) reste une observation signalée. `VOLUME_VWAP` et `ESCALIER_M5` sont des contextes passifs ; le volume, les VWAP et `VIDE_DE_CARNET` ne pilotent plus l'armement. La cascade M30 distingue `AMORCE`, `RELAIS` et `SATURATION`, et `bloc_eu` H1 suit la codirection EUR/GBP face à USD. Le Brief Flash corrige `❌ SI` et garde `VWAP_LDN`/`VWAP_NY` numériques sur la dernière séance disponible.
+
+Validation ciblée Brief, Radar, Cockpit, Cortex, Œil DB, Health Check, Bridge préouverture et Risk Shield : **447 tests réussis, zéro échec**, avec bases de test isolées. Le test d'intégration Cortex Digest fournit désormais `warmup_ok=1` à sa clôture H1. Bridge PID 27180 et Cortex PID 13344 sont restés actifs, sans redémarrage. Les quatre fichiers R9/R10 du dépôt principal conservent leurs SHA-256 de référence : MQ4 `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c`, EX4 `80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f`, Bridge `f9e72669e3364f7379464cff57ebed6b2a65a73c0acbd3758943782c2f902ddc`, Risk Shield `c669ced53c532e17d040f4f57346b3b9e0dbefa44c34185a412196790e941848`.
+
 ## 2026-12-02 — Contre-audit Radar Lot 1
 
 Deux corrections d'armement : INCURVATION M15 prend le sens de la devise qui s'incurve ; BASCULE_DUO M5 désarme l'ancien sens avant de réarmer le nouveau. Replay froid du 02/12 : 16 balises, contre 16 dans l'audit ; à 12:30 UTC, M15 passe de +1 à -1, et à 12:35 UTC, M5 passe d'une fenêtre nulle à -1 jusqu'à 13:10 UTC. Les conséquences d'état concernent six balises ultérieures. Validation ciblée : 399 tests réussis, zéro échec. Seuils de fraîcheur par TF intégrés ; routeur Telegram revenu à e89742d. R9/R10 et processus live inchangés.

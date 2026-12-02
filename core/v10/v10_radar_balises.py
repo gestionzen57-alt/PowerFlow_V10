@@ -4,7 +4,7 @@ from bisect import bisect_right
 from collections import Counter
 from datetime import datetime, time, timedelta, timezone
 from functools import lru_cache
-from math import floor, fsum, sqrt
+from math import floor, fsum, log, sqrt
 from statistics import mean, median, pstdev
 
 from core.v10.v10_db_lens import TF_SECONDS
@@ -16,11 +16,13 @@ UTC = timezone.utc
 DUO = ("gbp", "usd")
 BLOCKS = (("gbp", "eur", "nzd", "aud"), ("usd", "jpy", "cad", "chf"))
 RADAR_TFS = ("h4", "h1", "m30", "m15", "m5", "m1")
+CONTEXT_TFS = ("w1", "d1", *RADAR_TFS)
 COOLDOWNS = {"h1": 60, "m30": 60, "m15": 30, "m5": 15, "m1": 10}
 DEFAULT_DAILY_CAP = 16
 DAILY_GROUPS = {"h1": "ambient", "m30": "ambient", "m1": "m1"}
 DAILY_GROUP_CAPS = {"ambient": 4, "m1": 6}
 M1_VOLUME_START = int(datetime(2026, 11, 27, tzinfo=UTC).timestamp())
+NY_RESERVE = 6
 
 
 def utc(stamp):
@@ -195,6 +197,137 @@ def extreme(value, low, high):
     return 1 if value >= high else -1 if value <= low else 0
 
 
+def force_logit(value):
+    value = min(99.5, max(.5, value))
+    return log(value / (100 - value))
+
+
+def parallel_diagnostic(bars):
+    tail = consecutive(bars, "m15", 4)
+    if not tail or any(any(c not in bar["forces"] for c in DUO) for bar in tail):
+        return None
+    g, u = ([bar["forces"][c] for bar in tail] for c in DUO)
+    dg, du = g[-1] - g[0], u[-1] - u[0]
+    if not all(sign(b - a) == sign(dg) != 0 for a, b in zip(g, g[1:])):
+        return None
+    if not all(sign(b - a) == sign(du) == sign(dg) for a, b in zip(u, u[1:])):
+        return None
+    widening = abs(g[-1] - u[-1]) - abs(g[0] - u[0])
+    if dg < 0 and du < 0 and widening >= 4:
+        return "CHUTE_DIFF"
+    if widening <= 2 and abs(dg - du) <= 4:
+        return "CONGESTION_PARALLELE"
+    return None
+
+
+def staircase(bars, tf):
+    tail = consecutive(bars, tf, 4)
+    if not tail:
+        return {}
+    result = {}
+    for currency in DUO:
+        values = [bar["forces"].get(currency) for bar in tail]
+        if None in values:
+            continue
+        step = sign(values[-1] - values[0])
+        if step and all(sign(b - a) == step for a, b in zip(values, values[1:])):
+            ranks = [sorted(bar["forces"], key=bar["forces"].get).index(currency) + 1
+                     for bar in tail if len(bar["forces"]) == 8]
+            if (extreme(values[0], 25, 75) and -extreme(values[0], 25, 75) == step
+                    or len(ranks) == 4 and abs(ranks[-1] - ranks[0]) >= 3):
+                result[currency.upper()] = values
+    return result
+
+
+def double_hump(bars):
+    tail = consecutive(bars, "m5", 5)
+    if not tail:
+        return {}
+    result = {}
+    for currency in DUO:
+        values = [bar["forces"].get(currency) for bar in tail]
+        if None not in values and values[1] > 70 and values[3] > 70 and values[3] < values[1] \
+                and values[0] < values[1] > values[2] < values[3] > values[4]:
+            result[currency.upper()] = [values[1], values[3]]
+    return result
+
+
+def cycle_d1(bars):
+    if not bars or not bars[-1].get("forces"):
+        return []
+    current = bars[-1]["forces"]
+    tags = []
+    if sum(40 <= value <= 60 for value in current.values()) >= 3:
+        tags.append("TRANSITION_50")
+    if current.get("usd") is not None and len(bars) >= 3 and all(
+            abs(bar["forces"].get("usd", 0) - current["usd"]) <= 2 for bar in bars[-3:]):
+        tags.append("STAGNATION_USD")
+    if len(bars) >= 2 and gap(bars[-2]) is not None and sign(gap(bars[-2])) != sign(gap(bars[-1])):
+        tags.append("CROISEMENT_D1")
+    if any(extreme(value, 20, 80) for value in current.values()):
+        tags.append("EXTREME_D1")
+    return tags
+
+
+def horizon_readings(cut):
+    """Lecture causale, toujours dans le TF d'origine de chaque force."""
+    readings = {}
+    for tf in CONTEXT_TFS:
+        series = cut[tf]
+        if not series:
+            readings[tf.upper()] = {}
+            continue
+        bar = series[-1]
+        forces = bar.get("forces_observation", bar.get("forces", {}))
+        valid = {key: value for key, value in forces.items() if isinstance(value, (int, float))}
+        ordered = sorted(valid, key=valid.get, reverse=True)
+        previous = series[-2] if len(series) >= 2 else None
+        previous_forces = previous.get("forces_observation", previous.get("forces", {})) if previous else {}
+        logit_gap = None
+        if all(key in valid and key in previous_forces for key in DUO):
+            logit_gap = (force_logit(valid["gbp"]) - force_logit(valid["usd"])
+                         - force_logit(previous_forces["gbp"]) + force_logit(previous_forces["usd"]))
+        item = {"gbp": valid.get("gbp"), "usd": valid.get("usd"), "eur": valid.get("eur"),
+                "gap_gu": valid.get("gbp") - valid.get("usd") if all(key in valid for key in DUO) else None,
+                "top2": [key.upper() for key in ordered[:2]],
+                "bot2": [key.upper() for key in ordered[-2:]],
+                "dlogit_gu": logit_gap}
+        if tf == "w1":
+            item["warmup"] = "W1_WARMUP_LT_600" if bar.get("warmup_ok_observation") == 0 else "W1_OBSERVATION"
+            if previous:
+                item["closed_price_trend"] = sign(bar["close"] - previous["close"])
+        elif tf == "d1":
+            item["cycle"] = cycle_d1(series)
+        elif tf == "h4":
+            item["escalier_htf"] = staircase(series, "h4")
+            item["ciseau_panier"] = ([ordered[0].upper(), ordered[-1].upper()] if len(ordered) == 8 else [])
+        elif tf == "h1":
+            item["glu_h1"] = abs(item["gap_gu"]) <= 5 if item["gap_gu"] is not None else None
+            item["bloc_eu"] = (("UNI" if sign(valid["eur"] - valid["usd"]) ==
+                               sign(valid["gbp"] - valid["usd"]) else "FRACTURE")
+                               if all(key in valid for key in ("eur", "gbp", "usd")) else None)
+            item["isolement_pole"] = (ordered[0].upper() if len(ordered) == 8 and
+                                     valid[ordered[0]] - valid[ordered[1]] >= 12 else
+                                     ordered[-1].upper() if len(ordered) == 8 and
+                                     valid[ordered[-2]] - valid[ordered[-1]] >= 12 else None)
+        elif tf == "m30":
+            h4 = cut["h4"][-1].get("forces", {}) if cut["h4"] else {}
+            h4_gap = h4.get("gbp", 0) - h4.get("usd", 0) if all(key in h4 for key in DUO) else None
+            if item["gap_gu"] is not None and h4_gap is not None:
+                aligned = sign(item["gap_gu"]) == sign(h4_gap)
+                item["cascade"] = ("AMORCE" if not aligned else
+                                   "SATURATION" if abs(item["gap_gu"]) >= 25 else "RELAIS")
+            item["extreme_m30"] = {key.upper(): value for key, value in valid.items()
+                                   if extreme(value, 28, 72)}
+        elif tf == "m15":
+            item["parallel"] = parallel_diagnostic(series)
+        elif tf == "m5":
+            item["escalier_m5"] = staircase(series, "m5")
+            item["double_bosse"] = double_hump(series)
+        readings[tf.upper()] = item
+    return readings
+
+
 def cross_side(bars, tf, right):
     """Le dernier signe non nul traverse la ligne, égalité comprise."""
     current = bars[-1]
@@ -276,15 +409,22 @@ class Radar:
         self.last_m15 = None
         self.counts = Counter()
         self.group_counts = Counter()
+        self.m15_context = set()
 
     def disarm(self):
         self.armed_until = None
         self.armed_at = None
         self.armed_side = None
 
-    def has_budget(self, tf, day):
+    def has_budget(self, tf, day, stamp=None):
         if self.counts[day] >= self.daily_cap:
             return False
+        if stamp is not None and utc(stamp).hour < 12 and self.daily_cap >= NY_RESERVE:
+            if self.group_counts[day, "before_ny"] >= self.daily_cap - NY_RESERVE:
+                return False
+        if stamp is not None and utc(stamp).hour < 14 and self.daily_cap >= NY_RESERVE:
+            if self.group_counts[day, "before_late"] >= self.daily_cap - 3:
+                return False
         group = DAILY_GROUPS.get(tf)
         if group is None:
             return True
@@ -307,6 +447,10 @@ class Radar:
         armed_until = int(wake.timestamp()) if wake is not None else None
         day = utc(stamp).date()
         self.counts[day] += 1
+        if at.hour < 12:
+            self.group_counts[day, "before_ny"] += 1
+        if at.hour < 14:
+            self.group_counts[day, "before_late"] += 1
         if group := DAILY_GROUPS.get(tf):
             self.group_counts[day, group] += 1
         for kind in types:
@@ -376,12 +520,26 @@ class Radar:
                 self.coalitions.pop(name, None)
         if repulsion(bars, "m15", 7, 5, 8, 1):
             reasons["PINCEMENT_REPULSION"] = {"gap": [gap(bar) for bar in bars[-2:]]}
+        diagnostic = parallel_diagnostic(bars)
+        self.m15_context = {diagnostic} if diagnostic else set()
+        # La congestion est un contexte, jamais un déclencheur autonome.
+        for currency in DUO:
+            tail = consecutive(bars, "m15", 2)
+            if len(tail) == 2:
+                before, after = (bar["forces"].get(currency) for bar in tail)
+                if before is not None and after is not None and (before > 80 or before < 20):
+                    delta = force_logit(after) - force_logit(before)
+                    tag = "WALL_WALK" if sign(delta) == sign(before - 50) else "ESSOUFFLEMENT"
+                    self.m15_context.add(tag)
         return reasons, metrics
 
     def m5(self, bars, metrics):
-        if metrics["regime"] == "VIDE_DE_CARNET" or self.glu is True:
+        if self.glu is True:
             return {}
         reasons = {}
+        steps = staircase(bars, "m5")
+        if peaks := double_hump(bars):
+            reasons["DOUBLE_BOSSE_DEGRESSIVE"] = peaks
         if side := cross_side(bars, "m5", "usd"):
             stamp = bars[-1]["bar_end_ts"]
             duration = TF_SECONDS["m5"]
@@ -398,13 +556,8 @@ class Radar:
             if grouped or departures or recent_m15:
                 reasons["BASCULE_DUO"] = {"gap": [gap(bar) for bar in bars[-2:]],
                                           "gbp_usd_jpy": grouped, "sorties_extreme": departures}
-        if metrics["regime"] in {"ABSORPTION", "ABSORPTION_FORTE", "REJET_FORT"}:
-            current = bars[-1]
-            levels = ("vwap_ldn", "vwap_ny", "vwap_day", "poc_m1")
-            touched = [key.upper() for key in levels if (level := metrics[key]) is not None
-                       and max(current["low"] - level, level - current["high"], 0) <= 3 * PIP + 1e-12]
-            if touched:
-                reasons["VOLUME_VWAP"] = {"contacts": touched, "regime": metrics["regime"]}
+                if steps:
+                    reasons["BASCULE_DUO"]["escalier_m5"] = steps
         return reasons
 
     def m1(self, bars, metrics, deriv=None):
@@ -413,22 +566,21 @@ class Radar:
             reasons["CROISEMENT"] = {"gap": [gap(bar) for bar in bars[-2:]]}
         if repulsion(bars, "m1", 2, 4, 1, 2):
             reasons["REPULSION"] = {"gap": [gap(bar) for bar in bars[-3:]]}
-        if metrics["regime"] != "VIDE_DE_CARNET":
-            previous, current = (bar["forces"] for bar in bars[-2:])
-            changes = {key: current[key] - previous[key] for key in DUO}
-            if deriv is None:
-                deriv = derivatives(bars, "m1", DUO)
-            ldr = dominance(deriv["gbp"][0], deriv["usd"][0]) if all(key in deriv for key in DUO) else 0
-            if max(map(abs, changes.values())) >= (7 if reasons else 9) and (
-                abs(changes["gbp"] - changes["usd"]) >= 8 or abs(ldr) >= .50
-            ):
-                reasons["VELOCITE"] = changes
+        previous, current = (bar["forces"] for bar in bars[-2:])
+        changes = {key: current[key] - previous[key] for key in DUO}
+        if deriv is None:
+            deriv = derivatives(bars, "m1", DUO)
+        ldr = dominance(deriv["gbp"][0], deriv["usd"][0]) if all(key in deriv for key in DUO) else 0
+        if max(map(abs, changes.values())) >= (7 if reasons else 9) and (
+            abs(changes["gbp"] - changes["usd"]) >= 8 or abs(ldr) >= .50
+        ):
+            reasons["VELOCITE"] = changes
         return reasons
 
     def scan(self, bars, start, end, events=(), *, emit_after=None):
         """Traite [start, end] par clôture. Les barres antérieures servent de contexte."""
         events = tuple(events)
-        series = {tf: bars.get(tf, []) for tf in RADAR_TFS}
+        series = {tf: bars.get(tf, []) for tf in CONTEXT_TFS}
         ends = {tf: [bar["bar_end_ts"] for bar in records] for tf, records in series.items()}
         market = None
         market_stamp = None
@@ -437,7 +589,7 @@ class Radar:
             veto = hygiene(now, events)
             if veto or (self.armed_until is not None and stamp >= self.armed_until):
                 self.disarm()
-            indices = {tf: bisect_right(ends[tf], stamp) for tf in RADAR_TFS}
+            indices = {tf: bisect_right(ends[tf], stamp) for tf in CONTEXT_TFS}
             fresh = {tf for tf, i in indices.items() if i and ends[tf][i - 1] == stamp}
             if not fresh.intersection(COOLDOWNS):
                 continue
@@ -455,8 +607,8 @@ class Radar:
                 m5 = cut["m5"] if latest is not None else []
                 market = {**anchored_vwaps(m5, m5_at), **effort(m5),
                           "poc_m1": poc_m1(cut["m1"], m5_at) if m5 else None}
-            liquid = market["regime"] != "VIDE_DE_CARNET"
-            for tf in COOLDOWNS:
+            # À clôture simultanée, la lecture M15 prime sur l'ambiance M30.
+            for tf in ("h1", "m15", "m5", "m30", "m1"):
                 tail = consecutive(cut[tf], tf, 2) if tf in fresh else []
                 if not tail or (tf != "m5" and any(gap(bar) is None for bar in tail)):
                     if tf in fresh and tf == "h1":
@@ -488,7 +640,7 @@ class Radar:
                            if (tf, kind) not in self.last_type or stamp - self.last_type[tf, kind] >= cooldown}
                 if list(reasons) == ["VELOCITE"] and max(map(abs, reasons["VELOCITE"].values())) < 9:
                     reasons.clear()
-                if not reasons or not self.has_budget(tf, now.date()):
+                if not reasons or not self.has_budget(tf, now.date(), stamp):
                     continue
                 side = gap_slope(cut[tf], tf) if tf in {"m15", "m5"} else None
                 if tf == "m15" and reasons.get("INCURVATION"):
@@ -501,7 +653,7 @@ class Radar:
                         if currency == "usd" and "usd" in changes:
                             side = -sign(changes["usd"][1] - changes["usd"][0])
                             break
-                if tf in {"m15", "m5"} and liquid and side:
+                if tf in {"m15", "m5"} and side:
                     self.armed_until = stamp + 35 * 60
                     self.armed_side = side
                 record = self.record(tf, now, tail[-1], cut, deriv, blocks, market, reasons, events)
@@ -513,6 +665,19 @@ class Radar:
         a = {key: pair[1] for key, pair in deriv.items()}
         context = {key.upper(): gap(cut[key][-1]) if cut[key] else None for key in ("h4", "h1", "m30")}
         hygiene = news.hygiene_tags(now, events)
+        forces_by_tf = {key.upper(): cut[key][-1].get("forces_observation", cut[key][-1].get("forces", {})) if cut[key] else {}
+                        for key in CONTEXT_TFS}
+        context_tags = {"M15": sorted(self.m15_context), "D1": cycle_d1(cut["d1"])}
+        if staircase(cut["h4"], "h4"):
+            context_tags["H4"] = ["ESCALIER_HTF"]
+        if cut["h1"] and len(cut["h1"][-1].get("forces", {})) == 8:
+            ordered = sorted(cut["h1"][-1]["forces"].values())
+            if ordered[1] - ordered[0] >= 12 or ordered[-1] - ordered[-2] >= 12:
+                context_tags["H1"] = ["ISOLEMENT_POLE_H1"]
+        relation = None
+        if tf == "m1" and self.armed_side:
+            intrinsic = sign(gap(bar) - gap(cut[tf][-2])) if len(cut[tf]) >= 2 else 0
+            relation = "ALIGNE" if intrinsic == self.armed_side else "REPLI_CONTRE"
         return {
             "at_utc": now.isoformat(),
             "bar_open_utc": utc(bar["ts_utc"]).isoformat(),
@@ -529,6 +694,12 @@ class Radar:
             **market,
             "price": bar["close"],
             "context_gaps": context,
+            "forces_by_tf": forces_by_tf,
+            "horizon_readings": horizon_readings(cut),
+            "context_tags": context_tags,
+            "w1_warmup": "W1_WARMUP_LT_600" if cut["w1"] and cut["w1"][-1].get("warmup_ok_observation") == 0 else None,
+            "m1_relation": relation,
+            "warning_tags": ["M15_CONGESTION_PARALLELE"] if tf == "m5" and "CONGESTION_PARALLELE" in self.m15_context else [],
             "armed_until_utc": utc(self.armed_until).isoformat() if self.armed_until is not None else None,
             "armed_side": self.armed_side,
             "sum8_warn": bar.get("sum8_warn", False),
@@ -541,7 +712,8 @@ def telegram(record):
     labels = {"GLU_H1": "Glu GBP/USD", "EXTREME_M30": "Transition d’extrême",
               "PLIURE_M30": "Pliure d’extrême", "INCURVATION": "Incurvation miroir",
               "COALITION": "Coalition", "PINCEMENT_REPULSION": "Pincement / répulsion",
-              "BASCULE_DUO": "Croisement GBP/USD", "VOLUME_VWAP": "Contact volume",
+              "BASCULE_DUO": "Croisement GBP/USD", "ESCALIER_M5": "Escalier M5",
+              "DOUBLE_BOSSE_DEGRESSIVE": "Double bosse dégressive",
               "CROISEMENT": "Croisement GBP/USD", "REPULSION": "Répulsion GBP/USD",
               "VELOCITE": "Pic de vélocité"}
     local = news.paris_time(datetime.fromisoformat(record["at_utc"]))
@@ -560,9 +732,9 @@ def telegram(record):
     if details.get("COALITION"):
         facts.extend(f"{key} (SCI {record['sci'][key]:.0%}, SDR {record['sdr'][key]:.1f})"
                      for key in details["COALITION"])
-    if details.get("VOLUME_VWAP"):
-        item = details["VOLUME_VWAP"]
-        facts.append(f"{item['regime']} · {' / '.join(item['contacts'])}")
+    facts.extend(record.get("warning_tags", []))
+    if record.get("m1_relation"):
+        facts.append("M1 " + record["m1_relation"])
     if exits := details.get("BASCULE_DUO", {}).get("sorties_extreme"):
         facts.append(f"Sortie d’extrême {' / '.join(exits)}")
     if record["regime"] == "VIDE_DE_CARNET":
@@ -601,6 +773,7 @@ def main(argv=None):
     parser.add_argument("--replay", type=date.fromisoformat, required=True, metavar="YYYY-MM-DD")
     parser.add_argument("--out-dir", type=Path, default=cockpit.EXPORT_DIR)
     parser.add_argument("--daily-cap", type=int, default=DEFAULT_DAILY_CAP)
+    parser.add_argument("--mode", choices=("forces-pures",), default="forces-pures")
     args = parser.parse_args(argv)
     if args.daily_cap < 1:
         parser.error("--daily-cap doit être positif")
@@ -609,7 +782,7 @@ def main(argv=None):
     path = args.out_dir / f"radar_balises_{args.replay.isoformat()}.jsonl"
     try:
         with closing(lens.open_readonly(cockpit.COLD_DB)) as conn:
-            bars = {tf: flash.load_bars(conn, tf, end, radar=True) for tf in RADAR_TFS}
+            bars = {tf: flash.load_bars(conn, tf, end, radar=True) for tf in CONTEXT_TFS}
         if not any(start <= bar["bar_end_ts"] <= end for series in bars.values() for bar in series):
             parser.exit(1, f"Aucune clôture le {args.replay} dans {cockpit.COLD_DB}\n")
         records = list(Radar(args.daily_cap).scan(bars, start, end, flash.radar_events()))
