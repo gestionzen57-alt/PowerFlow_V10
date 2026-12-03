@@ -1,5 +1,11 @@
 # Journal de reprise · PowerFlow V10
 
+## 3 décembre 2026 — Rotation Rangs V2.1
+
+Le 2 décembre, D1 apparaît à 23 h 00 Paris avec le badge ROLLOVER. D1 et H4 sont en DERIVE_PARALLELE, M30 et M15 en ROTATION_COALITION. La recette couvre aussi le 27 novembre, le 1er décembre et la plage du 30 novembre au 2 décembre. La plage ne fait qu'une copie froide.
+
+390 tests réussis, zéro skip. Le CSV léger comporte 23 colonnes. Le ticket local conserve les quatre rubriques et applique le plafond UTF-8 de 4 900 octets. Les quatre SHA-256 R9/R10 concordent. Aucun redémarrage live effectué.
+
 ## 2 décembre 2026 — Release Radar Forces Pures
 
 Le moteur Radar lit W1/D1 → M1 en préservant l'identité de chaque TF. Les lectures W1 en chauffe restent marquées comme observations. `VOLUME_VWAP` et `ESCALIER_M5` servent au contexte ; l'armement repose sur les forces pures. Le correctif `❌ SI` place l'invalidation du bon côté du mur HTF. La lecture M30 distingue `AMORCE` et `SATURATION`, et `bloc_eu` H1 compare EUR et GBP à USD. Les exemples texte et Telegram dans `D:/Backup_V10/audit_forces_pures/` portent `VWAP_LDN 1.30211` et `VWAP_NY 1.30206`.

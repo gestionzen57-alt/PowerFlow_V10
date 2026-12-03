@@ -238,6 +238,10 @@ def make_bar(row, tf, *, live=False):
     volume = row.get("tick_volume")
     bar["tick_volume"] = max(0, volume) if _numeric(volume) else None
 
+    spread = row.get("spread_points")
+    bar["spread_points"] = spread if _numeric(spread) and spread >= 0 else None
+    bar["warmup_ok"] = warmup_status(message_warmup(row))
+
     raw_forces = row.get("forces") if live else {c: row.get(f"f_{c}") for c in CURRENCIES}
     raw_forces = raw_forces if isinstance(raw_forces, dict) else {}
     forces = {}
@@ -267,7 +271,7 @@ def _closed_projection(conn, tf, *, timestamps_only=False):
         return None
     clock_columns = ("bar_time", "bar_time_utc", "created_ts", "created_at", "fatman_version", "bar_close_time", "close")
     wanted = clock_columns if timestamps_only else (
-        *clock_columns, "open", "high", "low", "tick_volume", "warmup_ok", *(f"f_{c}" for c in CURRENCIES)
+        *clock_columns, "open", "high", "low", "tick_volume", "spread_points", "warmup_ok", *(f"f_{c}" for c in CURRENCIES)
     )
     fields = ", ".join(f'"{c}"' for c in wanted if c in columns)
     closed = closed_predicate(columns)
