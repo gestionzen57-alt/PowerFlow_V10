@@ -470,15 +470,24 @@ def build_report(bars, now):
     latest = {tf: last(bars[tf]).get("forces", {}) for tf in TFS}
     h1_gap = diff(latest["h1"], "gbp", "usd")
     glue = "indisponible" if h1_gap is None else "ACTIF" if abs(h1_gap) <= 5 else "HORS GLU"
-    ages = [extreme_age(bars[tf], tf) for tf in ("m30", "m15")]
-    extreme_label = "OUI" if ages[0] else "NON"
+    crosses = [crossing_age(bars[tf], tf) for tf in ("m30", "m15")]
+    extremes = [extreme_age(bars[tf], tf) for tf in ("m30", "m15")]
+    extreme_label = "OUI" if extremes[0] else "NON"
     if not latest["m30"]:
         extreme_label = "indisponible"
-    ages_label = " / ".join(
-        f"{age} barre(s)" if latest[tf] else UNAVAILABLE for tf, age in zip(("m30", "m15"), ages)
+    extremes_label = " / ".join(
+        f"{age} barre(s)" if latest[tf] else UNAVAILABLE
+        for tf, age in zip(("m30", "m15"), extremes)
+    )
+    crosses_label = " / ".join(
+        f"{age} barre(s)" if age is not None and latest[tf] else UNAVAILABLE
+        for tf, age in zip(("m30", "m15"), crosses)
     )
     cascade = cascade_status(latest["m30"], latest["h4"])
-    glue_line = f"Glu H1 {glue} · Extrême M30 {extreme_label} · Âge M30/M15 {ages_label}"
+    glue_line = (
+        f"Glu H1 {glue} · Extrême M30 {extreme_label} · "
+        f"Âge M30/M15 {extremes_label} · Croisement M30/M15 {crosses_label}"
+    )
     cascade_line = f"M30 vs H4 · {cascade}"
     coalition_line = f"EUR-GBP · H1 {coalition(latest['h1'])} · M30 {coalition(latest['m30'])}"
     effort = m5_effort(bars["m5"])
@@ -532,7 +541,7 @@ def build_report(bars, now):
     if tag_text:
         lines.append(tag_text)
     telegram = build_telegram(bars, now, mobile_session, db_alert, latest, changes,
-                              cascade, ages[0], basket_available, ghosts, effort, calendar,
+                              cascade, extremes[0], basket_available, ghosts, effort, calendar,
                               weight.vwap, mobile_volume, weight=weight, vwaps=vwaps, market=market)
     lines.append(compact_rotation(bars))
     return "\n".join(lines) + "\n", telegram

@@ -9,7 +9,7 @@
 - Release Rotation Rangs V2.1 · Lot 2A de référence c6b1e57
 - **Lot ROTATION_M5_ET_ALERTES_V1** · débridage M5 8 forces via `forces_8` + tags session DST, rétrogradation `NOEUD_NAISSANCE` passif, 5 correctifs alertes Telegram + fusion symétrique `S9 <-> EURGBP_VETO`, Absorption V1 archivé hors dépôt dans `D:\Backup_V10\labo_absorption\`, R9/R10 intacts, `observe_only=True`.
 - Verrous R9/R10 OK · 4 SHA-256 de référence
-- PIDs de référence · Bridge 27180 · Cortex 13344 · veille Telegram 24032
+- PIDs de référence · Bridge 27180 · Cortex 13344 · veille Telegram 26612
 - Calendrier 03/12–04/12 Paris · 03/12 observation · 04/12 fenêtre Tier-1 NFP+CAD 14 h 15–15 h 30
 
 ## Observation

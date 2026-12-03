@@ -840,3 +840,43 @@ def test_telegram_light_open_londres_free_path_with_htf_walls(tmp_path, monkeypa
     )
     assert result.startswith("🟢 FENÊTRE OUVERTE"), f"Attendu 🟢 FENÊTRE OUVERTE, reçu: {result}"
     assert "Relais" in result and "volume M5 présent et espace libre" in result
+
+
+def test_crossing_age_consistency_report_telegram(tmp_path, monkeypatch):
+    """Non-régression : âge de croisement M30/M15 identique dans build_report() et build_telegram()."""
+    monkeypatch.setattr(flash.news, "LEDGER_PATH", tmp_path / "absent.json")
+    now = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    stamp = int(now.timestamp())
+    bars = {tf: [] for tf in ("w1", *flash.TFS)}
+    # Construire un historique M30/M15 avec un croisement GBP/USD il y a 2 barres (M30) et 7 barres (M15)
+    # M30 : durée 1800s, M15 : durée 900s
+    # Avant croisement : GBP > USD, après : GBP < USD
+    # Bars must be in chronological order (oldest first)
+    for tf, duration, cross_bars_ago in (("m30", 1800, 2), ("m15", 900, 7)):
+        bars[tf] = []
+        # cross_bars_ago + 1 bars BEFORE crossing (older)
+        for i in range(cross_bars_ago + 1, 0, -1):
+            bars[tf].append(bar(stamp - (cross_bars_ago + 1 + i) * duration, tf, gbp=60, usd=40))
+        # bar of crossing + cross_bars_ago bars AFTER crossing (strictly contiguous)
+        for i in range(cross_bars_ago + 1, 0, -1):
+            bars[tf].append(bar(stamp - i * duration, tf, gbp=40, usd=60))
+    # Autres TFs minimaux
+    for tf in ("w1", "d1", "h4", "h1", "m5", "m1"):
+        d = flash.lens.TF_SECONDS[tf]
+        bars[tf] = [bar(stamp - d, tf)]
+    report, telegram = flash.build_report(bars, now)
+    # Extraire l'âge depuis le rapport texte
+    import re
+    m = re.search(r"Croisement M30/M15 ([0-9]+) barre\(s\) / ([0-9]+) barre\(s\)", report)
+    assert m, f"Croisement M30/M15 non trouvé dans report: {report}"
+    report_m30, report_m15 = int(m.group(1)), int(m.group(2))
+    # Extraire l'âge depuis Telegram
+    m = re.search(r"Croisements : M30 ([0-9]+)b \(neuf\) / M15 ([0-9]+)b \(installé\)", telegram)
+    assert m, f"Croisements non trouvé dans telegram: {telegram}"
+    telegram_m30, telegram_m15 = int(m.group(1)), int(m.group(2))
+    # Doivent être identiques
+    assert report_m30 == telegram_m30, f"M30 diverge: report={report_m30} vs telegram={telegram_m30}"
+    assert report_m15 == telegram_m15, f"M15 diverge: report={report_m15} vs telegram={telegram_m15}"
+    # Vérifier les valeurs attendues (2 pour M30 = "neuf", 7 pour M15 = "installé")
+    assert report_m30 == 2 and telegram_m30 == 2
+    assert report_m15 == 7 and telegram_m15 == 7
