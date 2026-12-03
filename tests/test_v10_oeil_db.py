@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 import json
+import math
 import sqlite3
 
 import pytest
@@ -257,6 +258,30 @@ def test_s9_oceanic_and_eurgbp_veto(tmp_path):
     assert veto["details"]["e_g"] == -22 and veto["veto_contradiction_eurgbp"]
     router = AlertRouter(tmp_path / "alerts.jsonl", daily_cap=0)
     assert router.route(veto)["stage"] == 1
+
+
+def test_s9_veto_fused_once_and_m1_passive(tmp_path):
+    router = AlertRouter(tmp_path / "fused.jsonl", daily_cap=0)
+    base = dict(timeframe="M15", ts_utc=NOON, status="OBSERVATION_ONLY",
+                observe_only=True, g_u=2.0, dist_mur_pips=12.0,
+                veto_contradiction_eurgbp=True)
+    entry = router.route(base | {"signature": S9})
+    assert entry and "NAISSANCE CONTRARIÉE · VETO EUR-GBP" in entry["message"]
+    assert router.route(base | {"signature": EURGBP_VETO}) is None
+    assert len((tmp_path / "fused.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+    assert router.route(base | {"signature": EYE_SIGNATURES["m1"], "timeframe": "M1"}) is None
+    reverse = AlertRouter(tmp_path / "reverse.jsonl", daily_cap=0)
+    # B#7: EURGBP_VETO alone shows signature name, not "NAISSANCE CONTRARIÉE"
+    entry_rev = reverse.route(base | {"signature": EURGBP_VETO})
+    assert entry_rev and "VETO_CONTRADICTION_EURGBP" in entry_rev["message"]
+    assert "NAISSANCE CONTRARIÉE" not in entry_rev["message"]
+    # B#7: S9 now blocked after EURGBP_VETO at same (tf, stamp) — symmetric
+    assert reverse.route(base | {"signature": S9}) is None
+    assert len((tmp_path / "reverse.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+    # B#7: restart router, state restored, both orders still blocked
+    restart = AlertRouter(tmp_path / "reverse.jsonl", daily_cap=0)
+    assert restart.route(base | {"signature": S9}) is None
+    assert restart.route(base | {"signature": EURGBP_VETO}) is None
 
 
 def test_offline_export_with_clickable_archived_signatures(tmp_path):
@@ -701,3 +726,92 @@ def test_environment_paths_and_offline_excursion_orientation(tmp_path, monkeypat
     neutral = base | dict(signature=VETO, details={})
     assert _excursions(short, bars, ends)["+30m"] == dict(mfe_pips=5, mae_pips=15, source="M1")
     assert _excursions(neutral, bars, ends)["+60m"] == dict(up_pips=15, down_pips=5, source="M1")
+
+
+def test_make_bar_m5_eight_currency_basket():
+    """make_bar attaches forces_8/sdi_quality_8/sum8_8/sum8_warn_8 on M5 (B#1)."""
+    forces8 = {c: 50.0 for c in CURRENCIES}
+    forces8["gbp"] = 60.0
+    forces8["usd"] = 45.0
+    row = dict(bar_time=NOON - 300, close=1.3005, open=1.3000, high=1.3010, low=1.2995,
+               tick_volume=100, warmup_ok=1, **{f"f_{c}": v for c, v in forces8.items()})
+    bar = make_bar(row, "m5")
+    assert bar is not None
+    assert "forces_8" in bar and "sdi_quality_8" in bar and "sum8_8" in bar and "sum8_warn_8" in bar
+    assert len(bar["forces_8"]) == 8
+    assert bar["sdi_quality_8"] in ("ok", "sum8_warn")
+    assert set(bar["forces"].keys()) == {"gbp", "usd"}  # 2-key unchanged
+    # sum8_8 should be math.fsum of all 8
+    assert bar["sum8_8"] == pytest.approx(math.fsum(forces8.values()))
+    assert bar["sum8_warn_8"] == (not (350 <= bar["sum8_8"] <= 450))
+
+
+def test_make_bar_m5_low_warmup_quality():
+    """M5 with warmup_ok=0 gets low_warmup quality_8."""
+    forces8 = {c: 50.0 for c in CURRENCIES}
+    row = dict(bar_time=NOON - 300, close=1.3005, open=1.3000, high=1.3010, low=1.2995,
+               tick_volume=100, warmup_ok=0, **{f"f_{c}": v for c, v in forces8.items()})
+    bar = make_bar(row, "m5")
+    assert bar is not None
+    assert bar["sdi_quality_8"] == "low_warmup"
+    assert bar["sum8_8"] is None
+    assert bar["forces_8"] == {}
+
+
+def test_make_bar_m5_invalid_sdi_quality():
+    """M5 with incomplete forces gets invalid_sdi quality_8."""
+    forces8 = {c: 50.0 for c in CURRENCIES}
+    del forces8["jpy"]  # incomplete
+    row = dict(bar_time=NOON - 300, close=1.3005, open=1.3000, high=1.3010, low=1.2995,
+               tick_volume=100, warmup_ok=1, **{f"f_{c}": v for c, v in forces8.items()})
+    bar = make_bar(row, "m5")
+    assert bar is not None
+    assert bar["sdi_quality_8"] == "invalid_sdi"
+    assert bar["sum8_8"] is None
+    assert bar["forces_8"] == {}
+
+
+def test_make_bar_m5_full_basket_low_warmup_clears_forces():
+    """make_bar with full_basket=True and warmup_ok=0 clears forces on M5."""
+    forces8 = {c: 50.0 for c in CURRENCIES}
+    row = dict(bar_time=NOON - 300, close=1.3005, open=1.3000, high=1.3010, low=1.2995,
+               tick_volume=100, warmup_ok=0, **{f"f_{c}": v for c, v in forces8.items()})
+    bar = make_bar(row, "m5", full_basket=True)
+    assert bar is not None
+    assert bar["sdi_quality_8"] == "low_warmup"
+    assert bar["forces_8"] == {}
+    assert bar["forces"] == {}  # forces also cleared when full_basket=True and quality not ok
+
+
+def test_make_bar_m1_full_basket_low_warmup_clears_forces():
+    """make_bar with full_basket=True and warmup_ok=0 clears forces on M1 (B#1)."""
+    forces8 = {c: 50.0 for c in CURRENCIES}
+    row = dict(bar_time=NOON - 60, close=1.3005, open=1.3000, high=1.3010, low=1.2995,
+               tick_volume=100, warmup_ok=0, **{f"f_{c}": v for c, v in forces8.items()})
+    bar = make_bar(row, "m1", full_basket=True)
+    assert bar is not None
+    assert bar["forces"] == {}  # forces cleared for M1 too when full_basket=True and total is None
+
+
+def test_s9_blocked_without_flag_after_eurgbp_veto():
+    """S9 blocked at same (tf, stamp) after EURGBP_VETO even without veto_contradiction_eurgbp flag."""
+    from core.v10.v10_alert_router import AlertRouter
+    from core.v10.v10_cortex_observer import S9, EURGBP_VETO
+    import tempfile
+    tmpdir = tempfile.mkdtemp()
+    try:
+        router = AlertRouter(tmpdir + "/alerts.jsonl", daily_cap=0)
+        stamp = NOON
+        base = dict(timeframe="M15", ts_utc=stamp, status="OBSERVATION_ONLY",
+                    observe_only=True, g_u=2.0, dist_mur_pips=12.0,
+                    veto_contradiction_eurgbp=True)
+        # First route EURGBP_VETO alone
+        e1 = router.route(base | {"signature": EURGBP_VETO})
+        assert e1 is not None and "VETO_CONTRADICTION_EURGBP" in e1["message"]
+        # Then route S9 WITHOUT the flag (veto_contradiction_eurgbp removed)
+        e2 = router.route(base | {"signature": S9})
+        # Should be blocked because EURGBP_VETO was already emitted at same (tf, stamp)
+        assert e2 is None, "S9 should be blocked after EURGBP_VETO even without flag"
+    finally:
+        import shutil
+        shutil.rmtree(tmpdir)

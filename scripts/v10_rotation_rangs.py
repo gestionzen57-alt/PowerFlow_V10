@@ -16,6 +16,7 @@ from itertools import combinations
 from pathlib import Path
 from statistics import median
 from tempfile import NamedTemporaryFile
+from zoneinfo import ZoneInfo
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -28,7 +29,7 @@ from core.v10.v10_db_lens import (
 
 UTC = timezone.utc
 EXPORT_DIR = Path("D:/Backup_V10/export_froid")
-TARGET_TFS = TF_ORDER = ("d1", "h4", "h1", "m30", "m15")
+TARGET_TFS = TF_ORDER = ("d1", "h4", "h1", "m30", "m15", "m5")
 TF_LABELS = {tf: tf.upper() for tf in TF_ORDER}
 BLOCKS = {
     "COM": ("aud", "nzd", "cad"),
@@ -47,6 +48,43 @@ EPSILON = 1e-9
 TIER1_WINDOWS_UTC = (
     (datetime(2026, 12, 4, 13, 15, tzinfo=UTC), datetime(2026, 12, 4, 14, 30, tzinfo=UTC)),
 )
+LONDON = ZoneInfo("Europe/London")
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+def m5_session(stamp: int) -> str:
+    """Souveraineté M5 sur les horloges civiles réelles, fix et rollover prioritaires."""
+    end = datetime.fromtimestamp(stamp, UTC)
+    london = end.astimezone(LONDON).time()
+    new_york = end.astimezone(NEW_YORK).time()
+    if time(15, 45) <= london < time(16, 5):
+        return "WMR_FIX"
+    if time(16) <= new_york < time(18):
+        return "ROLLOVER"
+    if time(8) <= london < time(10):
+        return "PRUDENCE_OPEN_LDN"
+    if time(10) <= london < time(12):
+        return "MI_LDN · SOUVERAIN"
+    if time(7) <= london < time(8):
+        return "PRE_LDN · CONDITIONNEL"
+    if time(12) <= london < time(15, 45):
+        return "OVERLAP · CONDITIONNEL"
+    if london >= time(16, 5) and new_york < time(16):
+        return "NY_POSTFIX · MICROSCOPE"
+    return "ASIE · HORS_ACTIF"
+
+
+def m5_alert_eligible(session: str) -> bool:
+    return "SOUVERAIN" in session or "CONDITIONNEL" in session
+
+
+def _basket_view(bar: dict) -> tuple[dict, str | None, bool]:
+    """Return (forces, quality, sum8_warn) from 8-currency basket if available, else 2-currency."""
+    if "forces_8" in bar:
+        return bar["forces_8"], bar["sdi_quality_8"], bar["sum8_warn_8"]
+    return bar.get("forces", {}), bar.get("sdi_quality"), bar.get("sum8_warn", False)
+
+
 SUMMARY_COLUMNS = (
     "date", "tf", "bars", "close", "gbp_rank", "usd_rank", "eur_rank",
     "flux", "events_count", "bar_end_ts", "is_rollover",
@@ -64,7 +102,7 @@ def centered_logit(forces: dict[str, float]) -> dict[str, float]:
     # A binary grid preserves an exact zero sum within float precision.
     quantum = 2.0 ** -49
     centered = {c: round((logits[c] - mean) / quantum) * quantum for c in CURRENCIES[:-1]}
-    centered[CURRENCIES[-1]] = -sum(centered.values())
+    centered[CURRENCIES[-1]] = -math.fsum(centered.values())
     return centered
 
 
@@ -86,9 +124,16 @@ def load_tf_bars(conn: sqlite3.Connection, tf: str, target_date: datetime, *,
     if now_utc is None:
         # Keep the entire replay day, including the warm-up before its first close.
         start_ts = min(start_ts, start_day - 30 * duration)
-    bars = load_bars(conn, tf, start_ts, end_ts)
-    return [bar for bar in bars
-            if bar["sdi_quality"] in ("ok", "sum8_warn") and len(bar["forces"]) == len(CURRENCIES)]
+    bars = load_bars(conn, tf, start_ts, end_ts, full_basket=True)
+    filtered = []
+    for bar in bars:
+        forces, quality, warn = _basket_view(bar)
+        if quality in ("ok", "sum8_warn") and len(forces) == len(CURRENCIES):
+            # Create a lightweight copy with 8-currency forces for downstream pipeline
+            if "forces_8" in bar:
+                bar = dict(bar, forces=dict(forces), sdi_quality=quality, sum8_warn=warn)
+            filtered.append(bar)
+    return filtered
 
 
 def scaled_mad(values: list[float]) -> float:
@@ -163,7 +208,7 @@ def session_calendar() -> MacroTagCache | None:
 
 
 def classify_compartment(bar_end_ts: int, calendar: MacroTagCache | None = None) -> str:
-    end = datetime.fromtimestamp(bar_end_ts, UTC)
+    end = datetime.fromtimestamp(bar_end_ts, UTC).astimezone(LONDON)
     if (time(15, 30) <= end.time() < time(16, 30)
             or any(start <= end < stop for start, stop in TIER1_WINDOWS_UTC)
             or (calendar is not None and calendar.get_macro_tag(bar_end_ts) == "TIER1")):
@@ -231,6 +276,9 @@ def compute_variations(bars: list[dict], tf: str, *, calendar: MacroTagCache | N
             rho_S_D1_H4=None, rho_S_H4_H1=None, tau_K_D1_H4=None, tau_K_H4_H1=None,
             observe_only=True, **offsets, **flux, **concordance,
         ))
+        history[-1]["sum8_warn"] = not 350 <= math.fsum(forces.values()) <= 450
+        if tf.lower() == "m5":
+            history[-1]["session_m5"] = m5_session(stamp)
     return history
 
 
@@ -285,6 +333,7 @@ def detect_ordinal_events(history: list[dict], tf: str) -> list[dict]:
         if cluster:
             currencies = sorted(c.upper() for c, _ in cluster)
             details.append(dict(type="NOEUD_NAISSANCE", key="/".join(currencies),
+                                passive_only=True,
                                 currencies=currencies, cluster_forces=dict(cluster),
                                 spread_pts=cluster[-1][1] - cluster[0][1]))
         if i >= 3:
@@ -377,6 +426,41 @@ def summary_bar(history):
                 history[-1] if history else None)
 
 
+def compact_rotation(bars_by_tf: dict[str, list[dict]]) -> str:
+    """Lecture courte, chaque rang Schmitt calculé uniquement dans son TF."""
+    REGIME_SHORT = {
+        "DUEL_PUR_GU": "DUEL",
+        "ROTATION_COALITION": "COAL",
+        "SOLO_ENDOGENE": "SOLO_INT",
+        "SOLO_EXOGENE": "SOLO_EXT",
+        "DERIVE_PARALLELE": "DERIVE",
+    }
+    parts = []
+    for tf in ("h1", "m15", "m5"):
+        eligible = []
+        for bar in bars_by_tf.get(tf, []):
+            forces, quality, warn = _basket_view(bar)
+            if quality in ("ok", "sum8_warn", None) and len(forces) == len(CURRENCIES) and bar.get("bar_end_ts") is not None:
+                # Create lightweight copy with full 8-currency forces to avoid KeyError in compute_variations
+                eligible.append({**bar, "forces": dict(forces), "sdi_quality": quality, "sum8_warn": warn})
+        if not eligible:
+            last_bar = bars_by_tf.get(tf, [])[-1:]
+            session = f" · {m5_session(last_bar[0]['bar_end_ts'])}" if tf == "m5" and last_bar else ""
+            parts.append(f"{tf.upper()} —{session}")
+            continue
+        row = compute_variations(eligible[-30:], tf)[-1]
+        leader = min(row["ranks"], key=row["ranks"].get).upper()
+        regime_short = REGIME_SHORT.get(row['regime'], row['regime'])
+        item = (f"{tf.upper()} {regime_short} · {leader}#1"
+                f" G#{row['ranks']['gbp']} U#{row['ranks']['usd']}")
+        if tf == "h1":
+            item += f" · E#{row['ranks']['eur']}/G#{row['ranks']['gbp']}"
+        if tf == "m5":
+            item += f" · {row['session_m5']}"
+        parts.append(item)
+    return "Rotation · " + " | ".join(parts)
+
+
 def format_live_txt(all_tf_results: dict, target_date: datetime, mode: str = "live") -> str:
     lines = [f"V10 ROTATION RANGS V2.1 — {target_date:%Y-%m-%d} UTC ({mode})"]
     for tf in TF_ORDER:
@@ -388,10 +472,16 @@ def format_live_txt(all_tf_results: dict, target_date: datetime, mode: str = "li
         top = sorted(latest["forces"], key=latest["forces"].get, reverse=True)[:3]
         forces = " > ".join(f"{c.upper()}:{latest['forces'][c]:.1f}" for c in top)
         badge = " | ROLLOVER" if latest["is_rollover"] else ""
+        if tf == "m5":
+            badge += f" | {latest.get('session_m5', m5_session(latest['bar_end_ts']))}"
+        if latest.get("sum8_warn"):
+            badge += " | sum8_warn"
         lines.append(f"{tf.upper():<4} | {ranks} | {forces} | {latest['regime']} | {latest['ts_paris']}{badge}")
     if len(lines) == 1:
         lines.append("Aucune clôture admissible.")
-    events = sorted((e for result in all_tf_results.values() for e in result["events"]),
+    events = sorted((e for result in all_tf_results.values() for e in result["events"]
+                     if not e.get("passive_only") and (e["tf"] != "M5" or
+                     m5_alert_eligible(e.get("session_m5", "")))),
                     key=lambda e: e["bar_end_ts"], reverse=True)
     if events:
         lines.append("ÉVÉNEMENTS RÉCENTS")
@@ -475,6 +565,8 @@ def generate_html(all_tf_results: dict, target_date: datetime, mode: str = "live
                 key = escape(event.get("currency") or "/".join(event.get("currencies", [])))
                 parts.append(f'<li class="event-item {css}">{event["ts_paris"]} · '
                              f'{EVENT_LABELS[kind]} {key}')
+                if event.get("passive_only"):
+                    parts.append('<span class="badge">(log passif)</span>')
                 if mode == "replay" and any(event.get(f"mfe_{m}m_pips") is not None for m in (30, 60)):
                     parts.append('<span class="badge">REPLAY A POSTERIORI</span>')
                     for m in (30, 60):
@@ -625,11 +717,12 @@ def run_replay_range(start_date: datetime, end_date: datetime, *,
                 last = result["latest"]
                 if last is None:
                     continue
+                active_events = [e for e in result["events"] if not e.get("passive_only")]
                 summary.append(dict(
                     date=current.date().isoformat(), tf=tf.upper(), bars=len(result["history"]),
                     close=last["close"], gbp_rank=last["ranks"].get("gbp"),
                     usd_rank=last["ranks"].get("usd"), eur_rank=last["ranks"].get("eur"),
-                    flux=last["regime"], events_count=len(result["events"]),
+                    flux=last["regime"], events_count=len(active_events),
                     bar_end_ts=last["bar_end_ts"], is_rollover=last["is_rollover"],
                 ))
             current += timedelta(days=1)

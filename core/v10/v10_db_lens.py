@@ -165,9 +165,9 @@ def message_warmup(row):
     return warm
 
 
-def sdi_quality(tf, forces, warm):
+def sdi_quality(tf, forces, warm, *, full_basket=False):
     """A valid basket carries its sum even when it warrants a warning."""
-    if tf in {"m1", "m5"}:
+    if tf in {"m1", "m5"} and not full_basket:
         return "ok", None
     if warmup_status(warm) == 0:
         return "low_warmup", None
@@ -211,7 +211,7 @@ def time_masks(ts_utc):
     }
 
 
-def make_bar(row, tf, *, live=False):
+def make_bar(row, tf, *, live=False, full_basket=False):
     """Apply the historical clock rule. Bridge messages use explicit UTC."""
     stamp = row.get("bar_time")
     if not _numeric(stamp) or stamp <= 0 or is_forming(row.get("is_forming")):
@@ -251,14 +251,39 @@ def make_bar(row, tf, *, live=False):
             value = value.get("value")
         if _numeric(value) and 0 <= value <= 100:
             forces[currency] = value
-    quality, total = sdi_quality(tf, forces, message_warmup(row) if live else row.get("warmup_ok"))
-    if tf not in {"m1", "m5"} and total is None:
+    quality, total = sdi_quality(tf, forces, message_warmup(row) if live else row.get("warmup_ok"), full_basket=full_basket)
+    # B#1: when full_basket=True and total is None (low_warmup/unknown_warmup/invalid_sdi),
+    # clear forces for ALL timeframes including m1
+    if full_basket and total is None:
+        forces = {}
+    elif tf not in {"m1", "m5"} and total is None:
         forces = {}
     if tf in {"m1", "m5"}:
         bar["eur_local"] = forces.get("eur")
         if tf == "m5":
             bar["radar_jpy"] = forces.get("jpy")
-        forces = {key: forces[key] for key in ("gbp", "usd") if key in forces}
+            # 8-currency basket for M5 (B#1)
+            warm = message_warmup(row) if live else row.get("warmup_ok")
+            ws = warmup_status(warm)
+            if ws == 0:
+                q8, t8, f8 = "low_warmup", None, {}
+            elif ws != 1:
+                q8, t8, f8 = "unknown_warmup", None, {}
+            elif len(forces) != len(CURRENCIES):
+                q8, t8, f8 = "invalid_sdi", None, {}
+            else:
+                t8 = math.fsum(forces.values())
+                q8 = "ok" if 350 <= t8 <= 450 else "sum8_warn"
+                f8 = dict(forces)
+            bar["forces_8"] = f8
+            bar["sdi_quality_8"] = q8
+            bar["sum8_8"] = t8
+            bar["sum8_warn_8"] = (q8 == "sum8_warn")
+            # If full_basket and quality_8 is not ok, clear forces for consistency
+            if full_basket and q8 not in ("ok", "sum8_warn"):
+                forces = {}
+        if not full_basket:
+            forces = {key: forces[key] for key in ("gbp", "usd") if key in forces}
     bar.update(forces=forces, sdi_quality=quality, sum8=total,
                sum8_warn=quality == "sum8_warn", **time_masks(bar["bar_end_ts"]))
     return bar
@@ -278,7 +303,7 @@ def _closed_projection(conn, tf, *, timestamps_only=False):
     return f'SELECT {fields} FROM "{table}" WHERE symbol=?{closed}'
 
 
-def load_bars(conn, tf, start, end, *, return_conflicts=False):
+def load_bars(conn, tf, start, end, *, return_conflicts=False, full_basket=False):
     """Inclusive bounds on open and close, respectively, in UTC.
 
     Args:
@@ -287,6 +312,7 @@ def load_bars(conn, tf, start, end, *, return_conflicts=False):
         start: Start timestamp (inclusive, bar open time)
         end: End timestamp (inclusive, bar close time)
         return_conflicts: If True, returns (bars, conflicts). If False (default), returns bars only for backward compatibility.
+        full_basket: If True, keeps all 8 forces for m1/m5 instead of truncating to gbp/usd.
 
     Returns:
         bars: List of bar dicts, or (bars, conflicts) if return_conflicts=True
@@ -301,7 +327,7 @@ def load_bars(conn, tf, start, end, *, return_conflicts=False):
     conflicts = []
     for record in rows:
         row = dict(record)
-        bar = make_bar(row, tf)
+        bar = make_bar(row, tf, full_basket=full_basket)
         if bar is None or bar["ts_utc"] < start or bar["bar_end_ts"] > end:
             continue
         created = epoch(row.get("created_at", row.get("created_ts")))

@@ -8,15 +8,17 @@ import time
 import re
 from collections import Counter
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from core.v10.v10_cortex_observer import ARCHIVE_TFS, EURGBP_VETO, EYE_SIGNATURES
+from core.v10.v10_cortex_observer import ARCHIVE_TFS, EURGBP_VETO, EYE_SIGNATURES, S9
 from core.v10.v10_db_lens import paris_time, time_masks
 from core.v10.v10_htf_walls import CLEARANCE_PIPS
+from scripts.v10_rotation_rangs import m5_alert_eligible, m5_session
 
 VETO = "VETO_CONG_H1"
 VETOES = {VETO, EURGBP_VETO}
@@ -71,6 +73,8 @@ class AlertRouter:
                 raise ValueError(f"Cooldown invalide pour {signature}")
             self.cooldowns[signature] = minutes
         self.latest = {}
+        self.fused_veto = set()          # (tf, stamp) where S9+EURGBP_VETO fused
+        self.eurgbp_veto_seen = set()    # (tf, stamp) where EURGBP_VETO alone was emitted
         self.daily = Counter()
         self.lock = Lock()
         self.telegram = self._load_telegram() if enable_telegram else None
@@ -119,6 +123,14 @@ class AlertRouter:
                     sig, tf, stamp = entry["signature"], entry["timeframe"], entry["ts_utc"]
                     if tf in SIGNATURE_TFS.get(sig, ()) and _valid_stamp(stamp):
                         self._remember(sig, tf, stamp)
+                        # B#7: restaurer fused_veto et le crédit daily cohérent
+                        if entry.get("fused_veto") is True:
+                            self.fused_veto.add((tf, stamp))
+                            if sig not in VETOES:
+                                self.daily[stamp // 86400] -= 1
+                        # B#7: restaurer EURGBP_VETO vu seul
+                        if entry.get("eurgbp_veto_alone") is True:
+                            self.eurgbp_veto_seen.add((tf, stamp))
                 except (KeyError, TypeError, ValueError):
                     continue
         except FileNotFoundError:
@@ -164,6 +176,10 @@ class AlertRouter:
     def route(self, event):
         signature, tf = event.get("signature"), event.get("timeframe")
         stamp = event.get("ts_utc")
+        if tf == "M1":
+            return None  # Microscope de contexte, jamais une alerte live.
+        if tf == "M5" and _valid_stamp(stamp) and not m5_alert_eligible(m5_session(stamp)):
+            return None
         if (tf not in SIGNATURE_TFS.get(signature, ()) or
                 event.get("status") != "OBSERVATION_ONLY" or event.get("observe_only") is not True or
                 not _valid_stamp(stamp) or self.stopped.is_set()):
@@ -188,12 +204,26 @@ class AlertRouter:
                     event.get("details", {}).get("blocked_by_wall") or
                     event.get("details", {}).get("veto_wmr_fix")):
                 return None
+        # B#7: fusion S9 + VETO EUR-GBP — seulement si S9 effectivement impliqué
+        s9_involved = signature == S9 and event.get("veto_contradiction_eurgbp") is True
+        veto_alone = signature == EURGBP_VETO
+        fused = s9_involved
         with self.lock:
+            # Bloquer tout EURGBP_VETO au même (tf, stamp) qu'un S9 déjà fusionné, même sans flag
+            if veto_alone and (tf, stamp) in self.fused_veto:
+                return None
+            # Bloquer S9 si EURGBP_VETO seul déjà émis au même (tf, stamp) — même sans flag sur S9
+            if signature == S9 and (tf, stamp) in self.eurgbp_veto_seen:
+                return None
+            if fused and (tf, stamp) in self.fused_veto:
+                return None
+            if veto_alone and (tf, stamp) in self.eurgbp_veto_seen:
+                return None
             last = self.latest.get((signature, tf))
             cooldown = self.cooldowns.get(signature, 20 if tf in MICRO_TFS else 45)
             if last is not None and (stamp <= last or stamp - last < cooldown * 60):
                 return None
-            if (self.daily_cap is not None and signature not in VETOES and
+            if (self.daily_cap is not None and signature not in VETOES and not fused and
                     self.daily[stamp // 86400] >= self.daily_cap):
                 return None
             mt4_hour = (utc.hour + 2) % 24
@@ -202,11 +232,21 @@ class AlertRouter:
             gap_text = f"G-U {gap:+.1f}" if gap is not None else "G-U indisponible"
             wall_name = event.get("nearest_wall_name") or "nom inconnu"
             wall_text = f"Mur {wall:.1f}p ({wall_name})" if wall is not None else "Mur indisponible"
-            verdict = signature if signature in VETOES else "PISTE"
+            # B#7: libellé NAISSANCE CONTRARIÉE seulement si S9 impliqué
+            verdict = ("🟡 NAISSANCE CONTRARIÉE · VETO EUR-GBP" if fused else
+                       signature if signature in VETOES else "PISTE")
             message = f"{clocks} · GBPUSD {tf} · {signature}\n{gap_text} · {wall_text} · {verdict}"
-            entry = dict(event, message=message, stage=2 if tf in MICRO_TFS else 1)
+            # B#7: persister fused_veto et eurgbp_veto_alone dans l'entrée JSONL
+            entry = dict(event, message=message, stage=2 if tf in MICRO_TFS else 1,
+                         fused_veto=fused, eurgbp_veto_alone=veto_alone)
             self._append(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
             self._remember(signature, tf, stamp)
+            if fused:
+                self.fused_veto.add((tf, stamp))
+                if signature not in VETOES:
+                    self.daily[stamp // 86400] -= 1
+            if veto_alone:
+                self.eurgbp_veto_seen.add((tf, stamp))
             if self.worker is not None and not self.stopped.is_set():
                 try:
                     self.queue.put_nowait(message)
@@ -221,6 +261,6 @@ class AlertRouter:
         try:
             with urlopen(request, timeout=2.0):
                 pass
-        except (OSError, ValueError):
-            # The exception can include a URL containing credentials.
+        except (OSError, ValueError, HTTPException):
+            # B#12: capturer HTTPException, log générique sans URL/token/secret
             logging.warning("Échec de l'envoi Telegram du veilleur.")

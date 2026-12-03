@@ -41,15 +41,15 @@ def test_vwap_ancres_et_dst(month, london, new_york):
     day = datetime(2026, month, 20, tzinfo=UTC)
     start = int(day.timestamp())
     bars = [bar("m5", start + 5 * 60, price=1.1)]
-    for hour, price, volume in [(london, 1.2, 200), (new_york, 1.3, 100)]:
+    for hour, price, volume in [(london + 1, 1.2, 200), (new_york, 1.3, 100)]:
         bars.extend(bar("m5", start + hour * 3600 + i * 300, price=price, volume=volume)
                     for i in range(1, 13))
     bars.append(bar("m5", start + (new_york + 1) * 3600 + 300, price=2))
     assert radar.anchored_vwaps(bars, day + timedelta(hours=london, minutes=55))["vwap_ldn"] is None
     before_ny = radar.anchored_vwaps(bars, day + timedelta(hours=new_york, minutes=55))
-    assert before_ny["vwap_ny"] is None
+    assert before_ny["vwap_ny"] == pytest.approx(1.3)
     result = radar.anchored_vwaps(bars, day + timedelta(hours=new_york + 1))
-    assert result["vwap_ldn_anchor_utc"][11:16] == f"{london:02d}:00"
+    assert result["vwap_ldn_anchor_utc"][11:16] == f"{london + 1:02d}:00"
     assert result["vwap_ny_anchor_utc"][11:16] == f"{new_york:02d}:00"
     assert {key: result[key] for key in ("vwap_ldn", "vwap_ny", "vwap_day")} == pytest.approx({
         "vwap_ldn": (2 * 1.2 + 1.3) / 3, "vwap_ny": 1.3,
@@ -303,13 +303,13 @@ def test_watch_opt_in_sur_copie_froide_journal_et_telegram(tmp_path, monkeypatch
         ccys = ", ".join(f"f_{key} REAL" for key in flash.lens.CURRENCIES)
         conn.execute(f"""CREATE TABLE closed_m5 (
             symbol TEXT, bar_time INTEGER, bar_time_utc INTEGER, created_at TEXT, is_forming INTEGER,
-            high REAL, low REAL, close REAL, tick_volume INTEGER, {ccys})""")
+            open REAL, high REAL, low REAL, close REAL, tick_volume INTEGER, warmup_ok INTEGER, {ccys})""")
         for delta, gbp, jpy, forming in [(-900, 80, 80, 1), (-600, 45, 50, 0), (-300, 56, 55, 0)]:
             when = STAMP + delta
             values = [({"gbp": gbp, "jpy": jpy}).get(key, 50) for key in flash.lens.CURRENCIES]
-            conn.execute("INSERT INTO closed_m5 VALUES (" + ",".join("?" for _ in range(17)) + ")",
-                         ("GBPUSD", when + 7200, when, NOON.isoformat(), forming, 1.301, 1.299, 1.3,
-                          100, *values))
+            conn.execute("INSERT INTO closed_m5 VALUES (" + ",".join("?" for _ in range(19)) + ")",
+                         ("GBPUSD", when + 7200, when, NOON.isoformat(), forming, 1.301, 1.301, 1.299, 1.3,
+                          100, 1, *values))
         conn.commit()
     before = source.read_bytes()
     monkeypatch.setattr(flash, "SOURCE_DB", source)
@@ -337,7 +337,7 @@ def test_watch_opt_in_sur_copie_froide_journal_et_telegram(tmp_path, monkeypatch
         stream.write(b'{tronque\n\xff\n{}\n')
     assert flash.main(args + ["--enable-balises"]) == 0  # Reprise sans doublon.
     assert capsys.readouterr().err.count("ligne ignorée") == 3
-    assert len(sent) == 1 and len(sent[0].splitlines()) <= 6 and sent[0].startswith("⚡ FLASH M5")
+    assert len(sent) == 1 and len(sent[0].splitlines()) <= 7 and sent[0].startswith("⚡ FLASH M5")
     assert (tmp_path / "radar_balises.lock").exists()
     assert not flash.EXPORT_DIR.exists()
     assert record["at_utc"] == NOON.isoformat()
@@ -359,7 +359,8 @@ def test_watch_opt_in_sur_copie_froide_journal_et_telegram(tmp_path, monkeypatch
         assert not flash.load_bars(conn, "m1", STAMP, radar=True)
         m5 = flash.load_bars(conn, "m5", STAMP, radar=True)
         assert len(m5) == 2
-        assert all(set(row["forces"]) == {"gbp", "usd"} and row["sum8"] is None for row in m5)
+        # B#1: radar=True → full_basket=True → 8 forces ; sum8 peut être None si warmup inconnu
+        assert all(set(row["forces"]) == set(flash.lens.CURRENCIES) for row in m5)
 
 
 def test_watch_saute_io_hors_cloture_m5_et_rattrape_un_cycle(tmp_path, monkeypatch):
@@ -623,3 +624,29 @@ def test_fermeture_duo_en_sens_oppose_qui_se_rapproche_est_pincement():
     series = [bar("m5", STAMP + i * 300, gbp=g, usd=u)
               for i, (g, u) in enumerate(((54, 22), (50, 30), (47, 37)))]
     assert radar.curve_line("m5", series).endswith("pincement")
+
+
+def test_telegram_flash_m5_rounds_gaps():
+    """FLASH M5/M1 telegram uses round(G) - round(U) for gap display."""
+    from core.v10.v10_radar_balises import telegram
+    base = {
+        "at_utc": NOON.isoformat(), "tf": "M5", "types": ["BASCULE_DUO"],
+        "details": {"BASCULE_DUO": {}}, "price": 1.301, "curves_by_tf": {},
+        "armed_until_utc": (NOON + timedelta(minutes=35)).isoformat(),
+        "armed_side": 1, "hygiene_tags": [], "regime": None, "volz": None,
+        "sir_rel": None, "context_gaps": {"H4": 10, "H1": 5, "M30": -3},
+        "forces_by_tf": {"M15": {"gbp": 50, "usd": 50}},
+        "curves_by_tf": {
+            "M5": [
+                {"gbp": 54.4, "usd": 44.3},  # round: 54 - 44 = 10
+                {"gbp": 50.6, "usd": 48.2},  # round: 51 - 48 = 3
+                {"gbp": 47.8, "usd": 53.1},  # round: 48 - 53 = -5
+            ]
+        }
+    }
+    text = telegram(base)
+    # Gaps use rounded values: 54-44=10, 51-48=3, 48-53=-5
+    # Spread display shows last two gaps: +3→-5
+    assert "G 54→51→48↘" in text
+    assert "U 44→48→53↗" in text
+    assert "G-U +3→-5" in text

@@ -28,6 +28,8 @@ from core.v10 import v10_radar_balises as radar_rules
 from core.v10.v10_radar_balises import DEFAULT_DAILY_CAP
 from scripts.v10_cockpit_pack import EXPORT_DIR
 from scripts import v10_news_ledger as news
+from scripts.v10_rotation_rangs import compact_rotation
+from zoneinfo import ZoneInfo
 
 UTC = timezone.utc
 SOURCE_DB = lens.SOURCE_DB
@@ -37,16 +39,11 @@ TELEGRAM_GAP_TFS = ("h4", "h1", "m30", "m15")
 LATEST_NAME = "brief_flash_latest.txt"
 UNAVAILABLE = "—"
 WATCH_NOTICES = {(16, 35): "Pré-alerte WMR Fix", (17, 6): "Levée WMR Fix"}
-SESSIONS = (
-    (420, 600, "LONDRES (Fiable)", "🌅 LONDRES"),
-    (600, 720, "MI-LONDRES (TickVol prudent)", "⏳ MI-LONDRES (vol prudent)"),
-    (720, 945, "OVERLAP NY (Créneau roi)", "🔥 OVERLAP NY"),
-    (945, 1260, "FIN NY (Liquidité décroissante)", "🌆 FIN NY"),
-)
 
 
 def load_bars(conn, tf, end, *, radar=False):
-    result = lens.load_bars(conn, tf, end - lens.HISTORY_DAYS[tf] * 86400, end)
+    # B#1: lens.load_bars n'accepte pas 'radar' ; on transmet full_basket=True en mode radar
+    result = lens.load_bars(conn, tf, end - lens.HISTORY_DAYS[tf] * 86400, end, full_basket=radar)
     if tf == "w1":
         # W1 en chauffe : lecture brute seulement, jamais validée comme signal SDI.
         columns = {row[1] for row in conn.execute('PRAGMA table_info("closed_w1")')}
@@ -91,16 +88,16 @@ def logit_change(bars, tf):
 def basket_pole(change):
     if len(change) != len(lens.CURRENCIES):
         return None
-    center = sum(change.values()) / len(change)
+    center = math.fsum(change.values()) / len(change)
     energy = {c: (value - center) ** 2 for c, value in change.items()}
-    total = sum(energy.values())
+    total = math.fsum(energy.values())
     if not total:
         return None
     pole = max(energy, key=energy.get)
     percent = 100 * energy[pole] / total
     ghost = pole not in {"gbp", "usd"} and percent >= 65
     others = [value for c, value in change.items() if c not in {"gbp", pole}]
-    return pole, percent, change["gbp"] - sum(others) / len(others) if ghost else None
+    return pole, percent, change["gbp"] - math.fsum(others) / len(others) if ghost else None
 
 
 def sign(value):
@@ -253,7 +250,7 @@ def efficiency(bars):
     if len(window) < 4 or any(not contiguous(a, b, "m5") for a, b in zip(window, window[1:])):
         return None
     closes = [bar["close"] for bar in window]
-    travel = sum(abs(b - a) for a, b in zip(closes, closes[1:]))
+    travel = math.fsum(abs(b - a) for a, b in zip(closes, closes[1:]))  # B#11: fsum pour hygiène flottants
     return abs(closes[-1] - closes[0]) / travel if travel else 0.0
 
 
@@ -315,6 +312,18 @@ def microscope(bars, *, effort=None):
 
 def fmt(value, spec=".2f"):
     return UNAVAILABLE if value is None else format(value, spec)
+
+
+def anchored_vwap_label(vwaps, key, now):
+    value = vwaps.get(key)
+    if value is not None:
+        return f"{value:.5f}"
+    anchor = vwaps.get(key + "_anchor_utc")
+    if anchor:
+        opened = datetime.fromisoformat(anchor)
+        if now < opened:
+            return f"— (open {news.paris_time(opened):%H:%M})"
+    return "— (chauffe)"
 
 
 def price_levels(bars, now, tf):
@@ -400,9 +409,28 @@ def macro_lines(now, context=None):
 
 
 def build_report(bars, now):
-    minute = now.hour * 60 + now.minute
-    session, mobile_session = next(((label, mobile) for start, stop, label, mobile in SESSIONS
-                                    if start <= minute < stop), ("ASIE (Hors actif)", "🌙 ASIE"))
+    london = now.astimezone(ZoneInfo("Europe/London")).time()
+    new_york = now.astimezone(ZoneInfo("America/New_York")).time()
+    london_min = london.hour * 60 + london.minute
+    ny_min = new_york.hour * 60 + new_york.minute
+    weekday = now.weekday() < 5
+    # B#5: Sessions DST réelles — WMR_FIX, ROLLOVER, NY_POSTFIX, créneaux Londres, reste ASIE
+    if weekday and 945 <= london_min < 965:
+        session, mobile_session = "VETO WMR FIX", "⛔ VETO WMR FIX"
+    elif weekday and 960 <= ny_min < 1080:
+        session, mobile_session = "VETO ROLLOVER", "⛔ VETO ROLLOVER"
+    elif weekday and london_min >= 965 and ny_min < 960:
+        session, mobile_session = "NY POSTFIX", "🌆 NY POSTFIX"
+    elif datetime.min.time().replace(hour=7) <= london < datetime.min.time().replace(hour=8):
+        session, mobile_session = "PRÉ-LONDRES", "🌅 PRÉ-LONDRES"
+    elif datetime.min.time().replace(hour=8) <= london < datetime.min.time().replace(hour=10):
+        session, mobile_session = "OPEN LONDRES", "🌅 OPEN LONDRES"
+    elif datetime.min.time().replace(hour=10) <= london < datetime.min.time().replace(hour=12):
+        session, mobile_session = "MI-LONDRES", "⏳ MI-LONDRES"
+    elif datetime.min.time().replace(hour=12) <= london < datetime.min.time().replace(hour=15, minute=45):
+        session, mobile_session = "OVERLAP NY", "🔥 OVERLAP NY"
+    else:
+        session, mobile_session = "ASIE", "🌙 ASIE"
     paris = news.paris_time(now)
     header = f"Brief Flash V10 · GBPUSD · {now:%Y-%m-%d %H:%M} UTC | {paris:%Y-%m-%d %H:%M} Paris"
     freshness, db_alert = database_freshness(last(bars["m1"]), now)
@@ -473,7 +501,7 @@ def build_report(bars, now):
         m5, m5_at = {}, now
     # Les ancres restent lisibles sur la dernière séance même si la DB est figée.
     vwaps = radar_rules.anchored_vwaps(bars["m5"], now)
-    anchors = " · ".join(f"{key.upper()} {fmt(vwaps[key], '.5f')} (ancre {vwaps[key + '_anchor_utc'][11:16]} UTC)"
+    anchors = " · ".join(f"{key.upper()} {anchored_vwap_label(vwaps, key, now)} (ancre {vwaps[key + '_anchor_utc'][11:16]} UTC)"
                          for key in ("vwap_ldn", "vwap_ny"))
     market = radar_rules.effort(bars["m5"] if m5 else [])
     if market["regime"] == "VIDE_DE_CARNET":
@@ -506,10 +534,11 @@ def build_report(bars, now):
     telegram = build_telegram(bars, now, mobile_session, db_alert, latest, changes,
                               cascade, ages[0], basket_available, ghosts, effort, calendar,
                               weight.vwap, mobile_volume, weight=weight, vwaps=vwaps, market=market)
+    lines.append(compact_rotation(bars))
     return "\n".join(lines) + "\n", telegram
 
 
-def telegram_light(session, veto, alerts, h1_gap, ghosts, cascade, nearest, volume, opposed):
+def telegram_light(session, veto, alerts, h1_gap, ghosts, cascade, nearest, volume, opposed, nearest_htf_dir=None, htf_walls_exist=False):
     if veto:
         red = "Fix en cours" if veto["title"] == "WMR_FIX" else "Rollover en cours"
     elif alerts:
@@ -525,18 +554,26 @@ def telegram_light(session, veto, alerts, h1_gap, ghosts, cascade, nearest, volu
     if red:
         return f"🔴 MAINS DANS LES POCHES — {red}"
 
-    if nearest is not None and nearest < CLEARANCE_PIPS:
-        reason = "Mur proche, guetter l’absorption M5/M1"
+    # B#2: utiliser nearest_htf_dir si dispo ; si None mais murs HTF existent -> voie libre (pas de repli sur nearest opposé)
+    if nearest_htf_dir is not None:
+        effective_nearest = nearest_htf_dir
+    elif htf_walls_exist:
+        effective_nearest = None  # voie libre : aucun mur HTF devant
+    else:
+        effective_nearest = nearest  # compat: pas de murs HTF du tout
+
+    if effective_nearest is not None and effective_nearest < CLEARANCE_PIPS:
+        reason = "Mur proche, guetter l'absorption M5/M1"
     elif cascade == "SATURATION":
-        reason = "Saturation, guetter l’absorption M5/M1"
+        reason = "Saturation, guetter l'absorption M5/M1"
     elif cascade in {"AMORCE", "RELAIS"}:
         if opposed:
             reason = f"{cascade.capitalize()}, {opposed} à contre-sens"
         elif volume is not None and volume < 1:
             reason = f"{cascade.capitalize()}, volume M5 faible"
-        elif h1_gap is None or nearest is None or volume is None:
+        elif h1_gap is None or (effective_nearest is None and not htf_walls_exist) or volume is None:
             reason = "Confirmation H1, niveaux ou volume manquants"
-        elif session in {"🌅 LONDRES", "🔥 OVERLAP NY"}:
+        elif session in {"🌅 OPEN LONDRES", "🔥 OVERLAP NY"}:
             return f"🟢 FENÊTRE OUVERTE — {cascade.capitalize()}, volume M5 présent et espace libre"
         else:
             reason = "Créneau prudent, surveiller la tenue du mouvement"
@@ -550,7 +587,7 @@ def structural_invalidation(bars, price, levels, direction, vwap):
         return "❌ SI · invalidation structurelle indisponible"
     edge = "low" if direction > 0 else "high"
     candidates = [(level, key.split("_")[1].upper()) for key, level in levels.items()
-                  if key.startswith("prev_") and key.endswith(f"_{edge}")]
+                  if key.startswith("prev_")]
     candidates.extend((bar.get(edge), tf.upper()) for tf in ("m15", "h1") for bar in bars[tf][-4:])
     candidates.extend(((levels.get(f"session_{edge}"), "Jour"), (vwap, "VWAP jour")))
     # Le seuil affiché à cinq décimales doit lui aussi rester du bon côté.
@@ -559,23 +596,58 @@ def structural_invalidation(bars, price, levels, direction, vwap):
     if not candidates:
         return "❌ SI · invalidation structurelle indisponible"
     pivot, label = min(candidates, key=lambda item: abs(item[0] - price))
+    
+    # B#8: exclure rollover et discontinuités dans m5_ranges
+    m5_bars = bars.get("m5", [])[-15:]
+    m5_ranges = []
+    for i, bar in enumerate(m5_bars):
+        if i == 0:
+            continue
+        prev = m5_bars[i - 1]
+        # Vérifier continuité (pas de gap > 5min) et pas de rollover
+        if not all(bar.get(key) is not None for key in ("high", "low")):
+            continue
+        if prev.get("close") is None:
+            continue
+        if bar["ts_utc"] - prev["ts_utc"] != lens.TF_SECONDS["m5"]:
+            continue
+        if rollover(bar["ts_utc"]) or rollover(prev["ts_utc"]):
+            continue
+        rng = max(bar["high"] - bar["low"],
+                  abs(bar["high"] - prev["close"]),
+                  abs(bar["low"] - prev["close"])) / PIP
+        m5_ranges.append(rng)
+    
+    buffer_pips = max(3.0, 0.5 * math.fsum(m5_ranges) / len(m5_ranges)) if m5_ranges else 3.0
+    on_level = abs(price - pivot) / PIP < 3.0
+    raw_pivot = pivot
+    if on_level:
+        pivot = pivot - direction * buffer_pips * PIP
     side = "dessous" if direction > 0 else "dessus"
     structure = "support" if direction > 0 else "résistance"
-    return (f"❌ SI M5 clôture au-{side} de {pivot:.5f} ({structure} {label})"
+    
+    # B#8: afficher niveau brut ET tampon
+    if on_level:
+        warning = f"⚠️ SUR NIVEAU · {raw_pivot:.5f} tampon {buffer_pips:.1f}p → {pivot:.5f} · "
+    else:
+        warning = ""
+    return (f"{warning}❌ SI M5 clôture au-{side} de {pivot:.5f} ({structure} {label})"
             " ➡️ biais invalidé")
 
 
-def telegram_conditions(bars, price, levels, direction, nearest, cascade, vwap):
+def telegram_conditions(bars, price, levels, direction, nearest_htf_dir, cascade, vwap):
     invalidation = structural_invalidation(bars, price, levels, direction, vwap) if direction else None
     if price is None:
         return ("✅ SI les clôtures M5 et M1 convergent ➡️ mouvement à confirmer",
                 invalidation or "❌ SI elles divergent ➡️ sens indécis")
-    walls = [level for key, level in levels.items() if key.startswith("prev_")]
-    if walls and nearest is not None and nearest < CLEARANCE_PIPS:
-        pivot = min(walls, key=lambda level: abs(level - price))
+    # B#2: nearest_htf_dir est None quand aucun mur HTF n'est dans le sens du biais
+    # -> ne pas traiter comme "mur proche", laisser passer vers la logique de range/jour
+    htf_walls = [level for key, level in levels.items() if key.startswith("prev_") and level is not None]
+    if htf_walls and nearest_htf_dir is not None and nearest_htf_dir < CLEARANCE_PIPS:
+        pivot = min(htf_walls, key=lambda level: abs(level - price))
         side = "dessus" if pivot <= price else "dessous"
         inverse = "dessous" if side == "dessus" else "dessus"
-        if direction and (pivot - price) * direction < 0:
+        if direction and (pivot - price) * direction < 0 and abs(pivot - price) / PIP >= 3:
             bias = "haussier" if direction > 0 else "vendeur"
             invalidation = f"❌ SI M5 clôture au-{inverse} de {pivot:.5f} (mur HTF) ➡️ biais {bias} invalidé"
         return (f"✅ SI M5 rejette {pivot:.5f} et M1 tient au-{side} ➡️ rejet confirmé",
@@ -584,11 +656,36 @@ def telegram_conditions(bars, price, levels, direction, nearest, cascade, vwap):
         if not levels:
             return ("✅ SI les clôtures M5 et M1 convergent ➡️ mouvement à confirmer",
                     "❌ SI elles divergent ➡️ sens indécis")
+        # B#8: couvrir branche neutre avec garde-fou < 3p — inversion corrigée
+        day_high = levels.get("session_high")
+        day_low = levels.get("session_low")
+        if day_high is not None and day_low is not None and price is not None:
+            # Vérifier si on est proche d'un bord (< 3p)
+            dist_high = abs(day_high - price) / PIP
+            dist_low = abs(day_low - price) / PIP
+            if dist_high < 3.0 or dist_low < 3.0:
+                edge = "haut" if dist_high < dist_low else "bas"
+                level = day_high if edge == "haut" else day_low
+                buffer_pips = 3.0
+                raw_level = level
+                # B#8 FIX: décaler le seuil VERS L'INTÉRIEUR du range
+                # Si proche du haut -> seuil = day_high - tampon, "clôture au-dessous"
+                # Si proche du bas -> seuil = day_low + tampon, "clôture au-dessus"
+                if edge == "haut":
+                    level = level - buffer_pips * PIP
+                    warning = f"⚠️ SUR NIVEAU · {raw_level:.5f} tampon {buffer_pips:.1f}p → {level:.5f} · "
+                    return (f"✅ SI M5 sort du range du jour et M1 tient ➡️ sortie confirmée",
+                            f"{warning}❌ SI M5 clôture au-dessous de {level:.5f} (range jour) ➡️ retour à l’équilibre")
+                else:
+                    level = level + buffer_pips * PIP
+                    warning = f"⚠️ SUR NIVEAU · {raw_level:.5f} tampon {buffer_pips:.1f}p → {level:.5f} · "
+                    return (f"✅ SI M5 sort du range du jour et M1 tient ➡️ sortie confirmée",
+                            f"{warning}❌ SI M5 clôture au-dessus de {level:.5f} (range jour) ➡️ retour à l’équilibre")
         return ("✅ SI M5 sort du range du jour et M1 tient ➡️ sortie confirmée",
                 "❌ SI M5 réintègre le range ➡️ retour à l’équilibre")
     higher = direction > 0
     day_edge = levels.get("session_high" if higher else "session_low")
-    candidates = [level for level in (*walls, day_edge)
+    candidates = [level for level in (*htf_walls, day_edge)
                   if level is not None and (level - price) * direction >= 0]
     pivot = min(candidates, key=lambda level: abs(level - price), default=price)
     if cascade == "SATURATION":
@@ -640,28 +737,93 @@ def build_telegram(bars, now, session, db_alert, latest, changes,
     if db_alert:
         age_m1 = (now.timestamp() - m1["bar_end_ts"]) / 60
         header += f" · ⚠️ DB FIGÉE (+{age_m1:.2f} min)"
-    light = telegram_light(session, veto, alerts, gaps["h1"], ghosts, cascade, nearest, volume, opposed)
-    eu = {"Bloc uni": "Bloc EU uni", "Fracture": "Fracture EUR-GBP",
-          "Neutre": "Bloc EU neutre", "indisponible": "Bloc EU indisponible"}[coalition(latest["h1"])]
-    basket = (f"⚠️ Force fantôme {', '.join(ghosts)}" if ghosts
-              else "Panier sain" if basket_available else "Panier indisponible")
-    bias = "fond haussier" if direction > 0 else "fond vendeur" if direction < 0 else "neutre"
 
-    clearance = "Espace inconnu"
-    if nearest is not None:
+    # B#2: nearest_htf_dir — strictement murs HTF (prev_w1_*, prev_d1_*), JAMAIS POC ni VWAP
+    htf_wall_keys = ("prev_w1_high", "prev_w1_low", "prev_d1_high", "prev_d1_low")
+    htf_walls = [levels[k] for k in htf_wall_keys if levels.get(k) is not None]
+    nearest_htf = None
+    if htf_walls and price is not None:
+        # Ne garder que ceux du bon côté du biais
+        if direction > 0:
+            candidates = [w for w in htf_walls if w >= price]
+        elif direction < 0:
+            candidates = [w for w in htf_walls if w <= price]
+        else:
+            candidates = htf_walls
+        if candidates:
+            nearest_htf = min(candidates, key=lambda w: abs(w - price))
+    nearest_htf_dir = abs(nearest_htf - price) / PIP if nearest_htf is not None and price is not None else None
+
+    # B#2: construire below/above en évaluant TOUTES les clés de prix nommées non-None
+    # par position relative au price (tout < price -> below, tout > price -> above)
+    if price is not None:
+        price_r = round(price, 5)
+        below = None
+        above = None
+        # Toutes les clés de prix nommées à considérer
+        all_price_keys = ("prev_w1_high", "prev_w1_low", "prev_d1_high", "prev_d1_low",
+                          "session_high", "session_low")
+        for key in all_price_keys:
+            val = levels.get(key)
+            if isinstance(val, (int, float)):
+                val_r = round(val, 5)
+                if val_r < price_r:
+                    if below is None or val > below:
+                        below = val
+                elif val_r > price_r:
+                    if above is None or val < above:
+                        above = val
+        # VWAP/POC comme niveaux additionnels
+        if isinstance(vwap, (int, float)):
+            val_r = round(vwap, 5)
+            if val_r < price_r and (below is None or vwap > below):
+                below = vwap
+            elif val_r > price_r and (above is None or vwap < above):
+                above = vwap
+        if weight and isinstance(weight.poc, (int, float)):
+            val_r = round(weight.poc, 5)
+            if val_r < price_r and (below is None or weight.poc > below):
+                below = weight.poc
+            elif val_r > price_r and (above is None or weight.poc < above):
+                above = weight.poc
+    else:
+        below = above = None
+
+    # Pour clearance / nearest, on utilise nearest_htf_dir si dispo, sinon nearest (tous niveaux)
+    # B#2: quand nearest_htf_dir is None (murs HTF existent mais PAS dans le sens du biais),
+    # afficher "Espace libre (aucun mur HTF devant)" — JAMAIS retomber sur nearest (mur opposé)
+    htf_walls_exist = len(htf_walls) > 0
+    if nearest_htf_dir is not None:
+        clearance = ("⚠️ Mur HTF" if nearest_htf_dir < CLEARANCE_PIPS else "Espace libre") + f" {nearest_htf_dir:.1f}p"
+        nearest = nearest_htf_dir
+    elif htf_walls_exist:
+        clearance = "Espace libre (aucun mur HTF devant)"
+        nearest = None
+    elif nearest is not None:
         clearance = ("⚠️ Mur HTF" if nearest < CLEARANCE_PIPS else "Espace libre") + f" {nearest:.1f}p"
+    else:
+        clearance = "Espace inconnu"
+    # Éviter le doublon "Mur ⚠️ Mur HTF" : clearance commence déjà par "⚠️" ou "Espace"
+    # On ne préfixe PAS "Mur " devant clearance dans where
 
     def level_label(value):
-        if value is None:
+        if value is None or price is None:
             return UNAVAILABLE
         distance = round((value - price) / PIP, 8)
         return f"{value:.5f} ({distance:+.1f}p)"
 
-    lows = [levels[key] for key in ("prev_d1_low", "prev_w1_low") if key in levels]
-    low = min(lows, key=lambda value: abs(value - price), default=None)
-    where = (f"🧱 OÙ · Prix {fmt(price, '.5f')} · Mur {clearance}\n"
-             f"D1 haut {level_label(levels.get('prev_d1_high'))} · Opp. {level_label(low)}\n"
-             f"Jour {fmt(levels.get('session_low'), '.5f')}–{fmt(levels.get('session_high'), '.5f')}")
+    lows = [levels[key] for key in ("prev_d1_low", "prev_w1_low") if key in levels and levels.get(key) is not None]
+    low = min(lows, key=lambda value: abs(value - price), default=None) if price is not None else None
+
+    # B#2: protéger price is None
+    if price is None:
+        where = "🧱 OÙ · Prix indisponible"
+    else:
+        where = (f"🧱 OÙ · Prix {fmt(price, '.5f')} · {clearance}"
+                 f" · Bas {level_label(below)} · Haut {level_label(above)}\n"
+                 f"D1 haut {level_label(levels.get('prev_d1_high'))} · Opp. {level_label(low)}\n"
+                 f"Jour {fmt(levels.get('session_low'), '.5f')}–{fmt(levels.get('session_high'), '.5f')}")
+
     if veto:
         end = news.paris_time(news.parse_event_time(veto["window_end_utc"]))
         return (f"⛔ VETO · GBP/USD · {news.paris_time(now):%H:%M} Paris ({now:%H:%M}U)\n"
@@ -677,12 +839,35 @@ def build_telegram(bars, now, session, db_alert, latest, changes,
                 f"Raison : {reason}\n"
                 f"Fin {news.paris_time(end):%H:%M} Paris · prochaine observation propre\n"
                 "Aucune balise directionnelle")
+
+    # B#10: ligne Rotation dédiée (pas concaténée) — compact_rotation renvoie déjà "Rotation · ..."
+    rot = compact_rotation(bars)
+    if rot.startswith("Rotation"):
+        rot_line = f"🔄 {rot}"
+    else:
+        rot_line = f"🔄 Rotation · {rot}"
+
+    # Passer nearest_htf_dir à telegram_light
+    light = telegram_light(session, veto, alerts, gaps["h1"], ghosts, cascade, nearest, volume, opposed, nearest_htf_dir, htf_walls_exist)
+    eu = {"Bloc uni": "Bloc EU uni", "Fracture": "Fracture EUR-GBP",
+          "Neutre": "Bloc EU neutre", "indisponible": "Bloc EU indisponible"}[coalition(latest["h1"])]
+    basket = (f"⚠️ Force fantôme {', '.join(ghosts)}" if ghosts
+              else "Panier sain" if basket_available else "Panier indisponible")
+    bias = "fond haussier" if direction > 0 else "fond vendeur" if direction < 0 else "neutre"
+
     lines = [header, f"{light} · {bias}", "⚡ CE QUI SE JOUE :"]
+    lines.append(rot_line)
+    # B#2 cosmétique: éviter le doublon "Bloc EU · Bloc EU uni"
+    eu_line = eu if eu.startswith("Bloc EU") else f"Bloc EU · {eu}"
+    lines.append(f"{eu_line} · {basket}")
+
     if nearest is not None and nearest < CLEARANCE_PIPS:
-        wall = min((value for key, value in levels.items() if key.startswith('prev_')),
-                   key=lambda value: abs(value - price), default=None)
-        if wall is not None:
-            lines.append(f"• Mur collé : {level_label(wall)} → guetter absorption / rejet M5-M1")
+        # B#2: utiliser nearest_htf_dir pour "Mur collé" (HTF only)
+        if nearest_htf_dir is not None and nearest_htf_dir < CLEARANCE_PIPS:
+            wall = nearest_htf
+            lines.append(f"• Mur collé HTF : {level_label(wall)} → guetter absorption / rejet M5-M1")
+        # B#2: si nearest_htf_dir is None (murs HTF existent mais pas dans le sens du biais),
+        # NE PAS afficher de "Mur collé" sur un mur opposé
     crosses = []
     for tf in ("m30", "m15"):
         crossed = crossing_age(bars[tf], tf)
@@ -699,18 +884,37 @@ def build_telegram(bars, now, session, db_alert, latest, changes,
             zones.append(f"🔸 {tf.upper()} approche")
         else:
             zones.append(f"{tf.upper()} marge")
+
+    # B#6: gap M5 arrondi pour affichage — round(g) - round(u) pour cohérence curve_line
+    m5_gap = gaps["m5"]
+    m5_forces = latest["m5"] if "m5" in latest else {}
+    g_val = m5_forces.get("gbp")
+    u_val = m5_forces.get("usd")
+    if g_val is not None and u_val is not None:
+        m5_gap_rounded = round(g_val) - round(u_val)
+    else:
+        m5_gap_rounded = round(m5_gap) if m5_gap is not None else None
+
+    # B#9: éradiquer "M5 Compression" — remplacer par "Vol/Range creux" / "Calme" / "étiré"
+    if m5_label == "Compression":
+        if m5_gap is not None and abs(m5_gap) >= 25:
+            m5_label = f"étiré {m5_gap_rounded:+d}"
+        elif m5_gap is not None and abs(m5_gap) < 15:
+            m5_label = "Calme"
+        else:
+            m5_label = "Vol/Range creux"
+
     lines.append(f"• {' · '.join(zones)} · M5 {m5_label}")
-    lines.append(f"• {eu} · {basket}")
     lines.append("📈 HISTOIRE DES COURBES (3 clôtures · IDENTITÉ TF)")
     lines.extend(radar_rules.curve_line(tf, bars[tf]) for tf in ("w1", *TFS))
-    yes, no = telegram_conditions(bars, price, levels, direction, nearest, cascade, vwap)
+    yes, no = telegram_conditions(bars, price, levels, direction, nearest_htf_dir, cascade, vwap)
     if direction:
         no = no.replace("biais invalidé", f"biais {'haussier' if direction > 0 else 'vendeur'} invalidé")
     lines.extend((where, yes, no))
     if weight is not None:
         vwaps = vwaps or {}
         z = UNAVAILABLE if weight.vol_z is None else f"{weight.vol_z:+.1f}σ"
-        lines.append(f"📊 VWAP J {fmt(weight.vwap, '.5f')} | LDN {fmt(vwaps.get('vwap_ldn'), '.5f')} | NY {fmt(vwaps.get('vwap_ny'), '.5f')}\n"
+        lines.append(f"📊 VWAP J {fmt(weight.vwap, '.5f')} | LDN {anchored_vwap_label(vwaps, 'vwap_ldn', now)} | NY {anchored_vwap_label(vwaps, 'vwap_ny', now)}\n"
                      f"POC {fmt(weight.poc, '.5f')} · VolZ {z}")
     else:
         lines.append(mobile_volume)

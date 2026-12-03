@@ -11,6 +11,7 @@ from core.v10.v10_db_lens import TF_SECONDS
 from core.v10.v10_htf_walls import PIP
 from core.v10.v10_cortex_observer import LONDON, NEW_YORK, _market_time
 from scripts import v10_news_ledger as news
+from scripts.v10_rotation_rangs import compact_rotation, m5_alert_eligible, m5_session
 
 UTC = timezone.utc
 DUO = ("gbp", "usd")
@@ -60,7 +61,7 @@ def session_anchor(now, name, hour):
 
 def anchored_vwaps(bars, now):
     now = now.astimezone(UTC)
-    anchors = {"vwap_ldn": session_anchor(now, "Europe/London", 7),
+    anchors = {"vwap_ldn": session_anchor(now, "Europe/London", 8),
                "vwap_ny": session_anchor(now, "America/New_York", 8),
                "vwap_day": now.replace(hour=0, minute=0, second=0, microsecond=0)}
     priced = [(bar["ts_utc"], (bar["high"] + bar["low"] + bar["close"]) / 3, bar["tick_volume"])
@@ -71,7 +72,8 @@ def anchored_vwaps(bars, now):
         window = [(price, vol) for stamp, price, vol in priced if stamp >= anchor.timestamp()
                   and (key != "vwap_day" or not in_rollover(utc(stamp)))]
         total = fsum(vol for _, vol in window)
-        result[key] = fsum(price * vol for price, vol in window) / total if len(window) >= 12 else None
+        # Six complete M5 bars are the thirty-minute warm-up.
+        result[key] = fsum(price * vol for price, vol in window) / total if len(window) >= 6 else None
     return result
 
 
@@ -339,8 +341,10 @@ def curve_line(tf, series):
         return f"{tf}  — · 3 clôtures indisponibles"
     g = [p["gbp"] for p in points]
     u = [p["usd"] for p in points]
-    gap = g[-1] - u[-1]
-    previous = g[-2] - u[-2] if len(g) >= 2 else gap
+    gap_float = g[-1] - u[-1]
+    gap = round(g[-1]) - round(u[-1])  # B#6: affichage arrondi pour cohérence ±1
+    previous_float = g[-2] - u[-2] if len(g) >= 2 else gap_float
+    previous = round(g[-2]) - round(u[-2]) if len(g) >= 2 else gap
     slope_g = sign(round(g[-1]) - round(g[-2])) if len(g) >= 2 else 0
     slope_u = sign(round(u[-1]) - round(u[-2])) if len(u) >= 2 else 0
     arrow = {1: "↗", -1: "↘", 0: "→"}
@@ -349,9 +353,9 @@ def curve_line(tf, series):
             "🔸" if 65 <= value <= 70 or 30 <= value <= 35 else "")
     if len(g) < 2:
         label = "1 clôture disponible"
-    elif sign(previous) != sign(gap) and previous and gap:
+    elif sign(previous_float) != sign(gap_float) and previous_float and gap_float:
         label = "croisé 0b"
-    elif slope_g and slope_u and slope_g != slope_u and abs(gap) < abs(previous) - 2:
+    elif slope_g and slope_u and slope_g != slope_u and abs(gap_float) < abs(previous_float) - 2:
         label = "pincement"
     elif (g[-2] >= 70 and slope_g < 0) or (g[-2] <= 30 and slope_g > 0) or (
             u[-2] >= 70 and slope_u < 0) or (u[-2] <= 30 and slope_u > 0):
@@ -362,7 +366,7 @@ def curve_line(tf, series):
         label = "parallèle"
     else:
         label = "respire"
-    badge = "🟢" if gap > 0 else "🔴" if gap < 0 else "⚪"
+    badge = "🟢" if gap_float > 0 else "🔴" if gap_float < 0 else "⚪"
     def path(values):
         return "→".join(str(round(value)) for value in values)
     return (f"{tf} {badge} {gap:+.0f} · G {path(g)}{arrow[slope_g] if len(g) >= 2 else ''}{mark(g[-1])} · "
@@ -552,7 +556,7 @@ class Radar:
             velocities = [deriv[currency][0] for currency in block]
             sci, sdr = cohesion(velocities)
             metrics[name] = (sci, sdr)
-            side = sign(sum(velocities))
+            side = sign(fsum(velocities))  # B#11: fsum pour hygiène flottants
             prior = self.coalitions.get(name, 0)
             if sci >= .75 and sdr >= 1.5 and side != prior:
                 reasons.setdefault("COALITION", {})[name] = {"sci": sci, "sdr": sdr}
@@ -669,6 +673,9 @@ class Radar:
                     reasons, blocks = self.m15(cut[tf], deriv)
                 elif tf == "m5":
                     reasons = self.m5(cut[tf], market)
+                    # B#3 CRITIQUE — Verrou M5 OPEN_LDN / NY_POSTFIX
+                    if not m5_alert_eligible(m5_session(stamp)):
+                        reasons.clear()
                 else:
                     reasons = self.m1(cut[tf], market, deriv)
                 if veto or (emit_after is not None and stamp < emit_after):
@@ -736,6 +743,8 @@ class Radar:
             "price": bar["close"],
             "context_gaps": context,
             "forces_by_tf": forces_by_tf,
+            "rotation": compact_rotation(cut) if any(
+                len(cut[key][-1].get("forces", {})) == 8 for key in ("h1", "m15", "m5") if cut[key]) else None,
             "curves_by_tf": {key.upper(): [item.get("forces_observation", item.get("forces", {}))
                                          for item in cut[key][-3:]] for key in CONTEXT_TFS},
             "horizon_readings": horizon_readings(cut),
@@ -762,6 +771,7 @@ def telegram(record):
     tf = record["tf"]
     details = record["details"]
     title = " + ".join(labels.get(kind, kind) for kind in record["types"])
+    rotation_line = record.get("rotation")
     if "GLU_H1" in details and not details["GLU_H1"].get("active"):
         title = title.replace("GLU H1", "SORTIE GLU H1")
     if details.get("INCURVATION"):
@@ -779,8 +789,8 @@ def telegram(record):
         if not values:
             return f"{name} — · 3 clôtures indisponibles"
         return curve_line(name, [{"forces": valueset} for valueset in values])
-    nearby = next(((key.upper(), record[key]) for key in ("vwap_ny", "vwap_ldn", "poc")
-                   if record.get(key) is not None), None)
+    nearby = next(((key.upper(), record[key]) for key in ("vwap_ny", "vwap_ldn", "poc_m1", "poc")
+                   if record.get(key) is not None), None)  # B#12: poc_m1 prioritaire, repli poc
     where = f"🧱 Prix {record['price']:.5f}"
     if nearby:
         where += f" · {nearby[0]} {nearby[1]:.5f} ({(nearby[1] - record['price']) / 0.0001:+.1f}p)"
@@ -805,7 +815,7 @@ def telegram(record):
                 sign(round(pair[-1][currency]) - round(pair[-2][currency]))]
         path = ("G " + "→".join(f"{p['gbp']:.0f}" for p in pair) + slope("gbp") + " · U " +
                 "→".join(f"{p['usd']:.0f}" for p in pair) + slope("usd")) if pair else "G/U indisponibles"
-        gaps = [p["gbp"] - p["usd"] for p in pair]
+        gaps = [round(p["gbp"]) - round(p["usd"]) for p in pair]
         spread = f"{gaps[-2]:+.0f}→{gaps[-1]:+.0f}" if len(gaps) >= 2 else "—"
         event_side = side(gaps[-1]) if gaps else side(armed_side)
         if event_side:
@@ -826,10 +836,14 @@ def telegram(record):
                  f"🔔 {title} · {relation}",
                  f"📈 {tf} : {path} | G-U {spread} | vél. G/U "
                  f"{record.get('sg_v0', {}).get('gbp', 0):+.1f}/{record.get('sg_v0', {}).get('usd', 0):+.1f}",
-                 where,
-                 f"📊 Effort : {record.get('regime') or '—'} · VolZ "
-                 f"{record['volz']:+.1f}σ · SIR {record['sir_rel']:.2f}" if record.get("volz") is not None and record.get("sir_rel") is not None
-                 else f"📊 Effort : {record.get('regime') or '—'} · VolZ — · SIR —"]
+                 where]
+        # B#10: ligne Rotation dédiée (pas concaténée sur Prix)
+        if rotation_line:
+            lines.append(f"🔄 {rotation_line}")
+        lines.append(
+            f"📊 Effort : {record.get('regime') or '—'} · VolZ "
+            f"{record['volz']:+.1f}σ · SIR {record['sir_rel']:.2f}" if record.get("volz") is not None and record.get("sir_rel") is not None
+            else f"📊 Effort : {record.get('regime') or '—'} · VolZ — · SIR —")
         if wake:
             lines.append(f"👁️ Fenêtre ouverte jusqu'à {wake:%H:%M} Paris")
         return "\n".join(lines)
@@ -841,7 +855,7 @@ def telegram(record):
     armed = ("surveillance haussière" if armed_side == 1 else
              "surveillance vendeuse" if armed_side == -1 else "surveillance neutre")
     lines = [f"🎯 ALERTE RADAR · GBP/USD · {local:%H:%M} Paris ({at:%H:%M}U) · {tf}",
-             f"🔔 DÉCLENCHEUR : {title}", "🧭 CE QUI SE JOUE :",
+             f"🔔 DÉCLENCHEUR : {title}", *([rotation_line] if rotation_line else []), "🧭 CE QUI SE JOUE :",
              f"• {tension}",
              f"• {armed}" + (f" jusqu'à {wake:%H:%M} Paris" if wake else "")
              + " · guetter M5/M1",

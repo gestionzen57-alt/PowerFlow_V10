@@ -1,5 +1,15 @@
 # STATE.md — PowerFlow V10
 
+## 2026-12-03 — Ticket mobile V10
+
+Le script `scripts/v10_mobile_autopilot.py` rafraîchit Brief Flash, cockpit live et Rotation Rangs V2.1 par copies froides SQLite en lecture seule. Le ticket reprend le SHA Git courant, les heures Paris/UTC et les trois condensés, avec plafond de 4 900 octets et contrôle anti-secrets. Telegram utilise uniquement `sendMessage` et `sendDocument`; Hermes local accepte `/ticket` et `/flash` avec délai et cooldown. Le planificateur couvre sept créneaux Paris en semaine. Les processus live ne sont pas redémarrés.
+
+Recette ciblée : 38 tests réussis, zéro skip. Suite complète : 1 901 réussis, 1 échec préexistant (`test_recv_multipart_no_noblock_in_source`), 3 skips. Publication Git suspendue car la condition de tests tous verts n'est pas remplie.
+
+## 2026-12-03 — Lot ROTATION_M5_ET_ALERTES_V1
+
+Débridage M5 8 forces (`forces_8` + `sdi_quality_8`/`sum8_8`), tags session DST réels, rétrogradation `NOEUD_NAISSANCE` passif. 5 correctifs alertes Telegram (clearance, `telegram_light`, Mur collé, `telegram_conditions`, doublon Bloc EU) + fusion symétrique `S9 <-> EURGBP_VETO`. Absorption V1 archivé hors dépôt (`D:\Backup_V10\labo_absorption\`). R9/R10 intacts, `observe_only=True`. **257 tests passés**.
+
 ## 2026-12-03 — Rotation Rangs V2.1
 
 Le moteur observe les clôtures D1 à M15 en identité TF stricte sur copie froide SQLite. Le JSONL expose les cinq régimes, les rangs hystérésés, les concordances causales et les compartiments. Le replay mesure les excursions GBP/USD sur les extrêmes M1 ou M5. Le CSV léger contient 23 colonnes. Le ticket local se limite à 4 900 octets UTF-8 et lit [NOW_V10](docs/V10/NOW_V10.md).
@@ -347,3 +357,4 @@ Préchauffage SQLite en lecture seule et interruptible, avec normalisation UTC e
   - `V10_EA.mq4` — `dbe20a25f7b6f4b29a64ca47501870aef2d8125028f13d5eb47fa803a365a60c`
   - `V10_EA.ex4` — `80ae5c4c266ee70c3eb44b5f223a6f14867aa49db802b0ab614699035fb0776f`
   - `v10_bridge_v11.py` — `f9e72669e3364f7379464cff57ebed6b2a65a73c0acbd3758943782c2f902ddc`
+

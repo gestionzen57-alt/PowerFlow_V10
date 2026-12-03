@@ -1,5 +1,18 @@
 # Journal de reprise · PowerFlow V10
 
+## 3 décembre 2026 — Lot ROTATION_M5_ET_ALERTES_V1
+
+Débridage M5 8 forces (`forces_8` + `sdi_quality_8`/`sum8_8`) via `full_basket=True`, tags session DST réels. Rétrogradation `NOEUD_NAISSANCE` passif. 5 correctifs alertes Telegram : clearance affiche « Espace libre (aucun mur HTF devant) » au lieu du mur opposé, `telegram_light` ouvre 🟢 FENÊTRE OUVERTE quand `nearest_htf_dir is None` + `htf_walls_exist`, Mur collé HTF seulement, `telegram_conditions` reçoit `nearest_htf_dir` sans repli, doublon Bloc EU évité. Fusion symétrique `S9 <-> EURGBP_VETO`. Absorption V1 archivé hors dépôt (`D:\Backup_V10\labo_absorption\`). R9/R10 intacts, `observe_only=True`. **257 tests passés**.
+
+## 3 décembre 2026 — Absorption V1, contrôle froid
+Radar `observe_only=True` en statut PISTES, hors circuit Telegram. Collecte Double Aveugle sur LDN/OVERLAP jusqu’à n ≥ 30. Rejeu à la clôture exacte · 1 200 pas M5, aucun front, veto le 30/11 à 16 h 10 UTC. Les clôtures M5 des deux anciens cas étaient disponibles après l’instant évalué.
+
+Sur la période Epps commune, M5 reste souverain sélectif hors OPEN_LDN, M1 reste Microscope W10, `NOEUD_NAISSANCE` passe en journal passif. Moratoire Double Aveugle maintenu. Exports dans `D:/Backup_V10/export_froid/`.
+
+## 3 décembre 2026 — Ticket mobile autonome
+
+Premier tir Telegram réel effectué avec le ticket frais du 03/12 à 06:49 Paris, 4 867 octets UTF-8. Les 38 tests ciblés Mobile Autopilot et Rotation Rangs sont verts, zéro skip. Suite complète : 1 901 réussis, 1 échec préexistant dans `test_v10_cpu_optimizations.py`, 3 skips ; pas de commit ni de push. Les quatre SHA-256 R9/R10 restent conformes ; Bridge, Cortex et Brief Flash conservent leurs PIDs. Le lanceur `D:/Backup_V10/V10_MOBILE_AUTOPILOT.bat` démarre la veille Paris.
+
 ## 3 décembre 2026 — Rotation Rangs V2.1
 
 Le 2 décembre, D1 apparaît à 23 h 00 Paris avec le badge ROLLOVER. D1 et H4 sont en DERIVE_PARALLELE, M30 et M15 en ROTATION_COALITION. La recette couvre aussi le 27 novembre, le 1er décembre et la plage du 30 novembre au 2 décembre. La plage ne fait qu'une copie froide.

@@ -1,5 +1,10 @@
 # V10 STATE — État du pipeline cognitif V10
 
+## 3 décembre 2026 — Absorption V1
+`core/v10/absorption_radar.py` · `observe_only=True`, PISTES, hors circuit Telegram. Collecte Double Aveugle sur LDN/OVERLAP jusqu’à n ≥ 30. Masques DST Londres/New York et clôtures disponibles à l’instant du rejeu.
+
+Audit Epps commun · M1 W10 4 674 barres (ρ 0,959, ping-pong 0,7 %), M5 W20 949 (ρ 0,964, 0,8 %), M15 W20 342 (ρ 0,961, 1,0 %). Doctrine PISTES · M5 souverain sélectif hors OPEN_LDN, M1 Microscope W10, `NOEUD_NAISSANCE` rétrogradé en journal passif. Moratoire Double Aveugle maintenu.
+
 > **ARCHIVE DE PHASE (2026-11-30 13:26 UTC / 14:26 Paris, ZCode — Doctrine Probabiliste + 3 Optiques + Compresseur Forensique)**
 > Référence au moment de la rédaction : branche `main`, HEAD `53ab9c23ce71044b9d24367cf11ae6bcd4190421`, **1403 tests V10 verts**. L'état officiel actuel est dans `../../STATE.md`.
 > **IDENTITY TF** : Mapping FATMAN_TF_MAP = IDENTITÉ (M15→M15, H1→H1, H4→H4, D1→D1) — **verrouillé**.

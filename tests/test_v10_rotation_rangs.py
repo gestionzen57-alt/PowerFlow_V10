@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -18,6 +19,31 @@ UTC = timezone.utc
 DAY = datetime(2026, 12, 2, tzinfo=UTC)
 STAMP = int(DAY.timestamp())
 CURRENCIES = rotation.CURRENCIES
+
+
+@pytest.mark.parametrize("day", [datetime(2026, 12, 3), datetime(2026, 7, 7)])
+@pytest.mark.parametrize(("hour", "minute", "expected"), [
+    (7, 30, "PRE_LDN · CONDITIONNEL"),
+    (8, 30, "PRUDENCE_OPEN_LDN"),
+    (10, 30, "MI_LDN · SOUVERAIN"),
+    (13, 30, "OVERLAP · CONDITIONNEL"),
+    (15, 50, "WMR_FIX"),
+    (16, 10, "NY_POSTFIX · MICROSCOPE"),
+])
+def test_m5_session_london_dst(day, hour, minute, expected):
+    local = day.replace(hour=hour, minute=minute, tzinfo=ZoneInfo("Europe/London"))
+    assert rotation.m5_session(int(local.timestamp())) == expected
+    assert rotation.m5_alert_eligible(expected) is ("CONDITIONNEL" in expected or "SOUVERAIN" in expected)
+
+
+def test_m5_session_asie_hors_actif():
+    """Asie returns HORS_ACTIF and is not alert-eligible (B#4)."""
+    winter = datetime(2026, 12, 3, 3, 0, tzinfo=ZoneInfo("Europe/London"))  # 03:00 London = Asia
+    assert rotation.m5_session(int(winter.timestamp())) == "ASIE · HORS_ACTIF"
+    assert rotation.m5_alert_eligible("ASIE · HORS_ACTIF") is False
+    summer = datetime(2026, 7, 7, 3, 0, tzinfo=ZoneInfo("Europe/London"))
+    assert rotation.m5_session(int(summer.timestamp())) == "ASIE · HORS_ACTIF"
+    assert rotation.m5_alert_eligible("ASIE · HORS_ACTIF") is False
 
 
 @pytest.fixture
@@ -42,7 +68,7 @@ def populated_db(tmp_path, monkeypatch, sample_bars_data):
     monkeypatch.setattr(rotation, "EXPORT_DIR", tmp_path)
     monkeypatch.setattr(light, "EXPORT_DIR", tmp_path)
     with closing(sqlite3.connect(database)) as conn:
-        for tf in (*rotation.TARGET_TFS, "w1", "m5", "m1"):
+        for tf in (*rotation.TARGET_TFS, "w1", "m1"):
             conn.execute(f"""
                 CREATE TABLE closed_{tf} (
                     symbol TEXT, bar_time INTEGER, bar_time_utc INTEGER, open REAL,
@@ -61,6 +87,9 @@ def populated_db(tmp_path, monkeypatch, sample_bars_data):
 
         for bar in sample_bars_data:
             insert("m15", bar["ts_utc"], bar)
+        for i in range(90):
+            bar = sample_bars_data[min(i // 3, len(sample_bars_data) - 1)]
+            insert("m5", STAMP + i * 300, bar)
         bar = sample_bars_data[-1]
         insert("d1", STAMP - 7200, bar)
         insert("h1", STAMP - 3600, bar)
@@ -230,6 +259,30 @@ def test_warmup_and_close_clock(populated_db):
     assert first["E_threshold"] is not None
 
 
+def test_m5_eight_currency_basket(populated_db):
+    """M5 bars carry forces_8 / sdi_quality_8 / sum8_8 / sum8_warn_8; load_tf_bars exposes 8-key forces for pipeline (B#1)."""
+    from core.v10.v10_db_lens import load_bars, cold_connection as lens_cold_connection
+    with lens_cold_connection(populated_db) as conn:
+        raw_bars = load_bars(conn, "m5", 0, 9999999999)  # default full_basket=False
+    assert raw_bars, "should have M5 bars"
+    bar = raw_bars[0]
+    # Original bar from load_bars has 2-key forces and 8-key forces_8
+    assert "forces_8" in bar and "sdi_quality_8" in bar and "sum8_8" in bar and "sum8_warn_8" in bar
+    assert len(bar["forces_8"]) == 8
+    assert bar["sdi_quality_8"] in ("ok", "sum8_warn")
+    assert set(bar["forces"].keys()) == {"gbp", "usd"}  # 2-key unchanged in raw bar
+    # sum8_warn_8 reflects actual 8-currency sum
+    if bar["sum8_8"] is not None:
+        assert bar["sum8_warn_8"] == (not (350 <= bar["sum8_8"] <= 450))
+    # load_tf_bars returns filtered bars with 8-key forces for pipeline
+    with lens_cold_connection(populated_db) as conn:
+        filtered_bars = rotation.load_tf_bars(conn, "m5", DAY)
+    assert filtered_bars
+    fbar = filtered_bars[0]
+    assert len(fbar["forces"]) == 8  # pipeline uses 8-key forces
+    assert fbar["sdi_quality"] in ("ok", "sum8_warn")
+
+
 def test_missing_spread_projection(tmp_path, monkeypatch):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     path = tmp_path / "legacy.sqlite"
@@ -246,6 +299,66 @@ def test_birth_node_largest_cluster():
     assert rotation.birth_cluster(dict(gbp=50, usd=54, eur=52, chf=51, nzd=60, aud=35, jpy=34)) == [
         ("gbp", 50), ("chf", 51), ("eur", 52), ("usd", 54)]
     assert not rotation.birth_cluster(dict(gbp=50, usd=54, eur=55))
+
+
+def test_classify_compartment_bst_summer():
+    """Compartment uses London time (BST in summer) for boundaries (B#13)."""
+    # 07:00 London summer = 06:00 UTC -> compartment A (07:00-17:00 London)
+    summer_07_london = datetime(2026, 7, 7, 7, 0, tzinfo=ZoneInfo("Europe/London"))
+    assert rotation.classify_compartment(int(summer_07_london.timestamp())) == "A"
+    # 06:00 London summer = 05:00 UTC -> compartment B (outside 07:00-17:00)
+    summer_06_london = datetime(2026, 7, 7, 6, 0, tzinfo=ZoneInfo("Europe/London"))
+    assert rotation.classify_compartment(int(summer_06_london.timestamp())) == "B"
+    # 17:00 London summer = 16:00 UTC -> compartment B (outside 07:00-17:00)
+    summer_17_london = datetime(2026, 7, 7, 17, 0, tzinfo=ZoneInfo("Europe/London"))
+    assert rotation.classify_compartment(int(summer_17_london.timestamp())) == "B"
+    # Winter: 07:00 London = 07:00 UTC -> compartment A
+    winter_07_london = datetime(2026, 12, 2, 7, 0, tzinfo=ZoneInfo("Europe/London"))
+    assert rotation.classify_compartment(int(winter_07_london.timestamp())) == "A"
+
+
+def test_events_count_excludes_passive_only():
+    """NOEUD_NAISSANCE (passive_only) excluded from active events_count (B#13)."""
+    sample = [
+        dict(bar_end_ts=STAMP + i * 300, forces=dict.fromkeys(CURRENCIES, 50.0),
+             close=1.25, open=1.25, high=1.251, low=1.249, spread_points=10,
+             is_rollover=False, sdi_quality="ok")
+        for i in range(10)
+    ]
+    history = rotation.compute_variations(sample, "m5")
+    events = rotation.detect_ordinal_events(history, "m5")
+    passive = [e for e in events if e.get("passive_only")]
+    active = [e for e in events if not e.get("passive_only")]
+    # NOEUD_NAISSANCE should be passive
+    assert any(e["type"] == "NOEUD_NAISSANCE" for e in passive)
+    assert not any(e["type"] == "NOEUD_NAISSANCE" for e in active)
+    assert len(active) < len(events)
+
+
+def test_compact_rotation_m5_short_format():
+    """compact_rotation uses short regime names, E#/G# format on M5 (B#10)."""
+    # Build minimal history - compute_variations will determine regimes from forces
+    base_forces = dict.fromkeys(CURRENCIES, 50.0)
+    bars_by_tf = {"h1": [], "m15": [], "m5": []}
+    stamp = STAMP
+    # Create enough bars for compute_variations (needs 20 for velocity window)
+    for tf in ("h1", "m15", "m5"):
+        for i in range(25):
+            forces = {**base_forces, "gbp": 50 + i * 0.5, "usd": 50 - i * 0.3, "eur": 50 + i * 0.1}
+            bars_by_tf[tf].append(dict(
+                bar_end_ts=stamp, forces=forces, close=1.25, open=1.25,
+                high=1.251, low=1.249, spread_points=10, is_rollover=False,
+                sdi_quality="ok"
+            ))
+            stamp += 300
+    out = rotation.compact_rotation(bars_by_tf)
+    # Check short regime names appear (at least one known short form)
+    short_regimes = {"DUEL", "COAL", "SOLO_INT", "SOLO_EXT", "DERIVE"}
+    assert any(r in out for r in short_regimes), f"No short regime in: {out}"
+    # Check E#/G# format on H1
+    assert "E#" in out and "G#" in out, f"Missing E#/G# in: {out}"
+    # Check M5 session present
+    assert "M5" in out
 
 
 def test_excursions_window_direction_spread_fallback_and_refractory():
@@ -348,3 +461,35 @@ def test_light_csv_from_db_and_raw(populated_db, tmp_path):
     assert not any(row["tf"] == "M1" for row in rows)
     assert all(float(row["f_gbp"]) > 0 and row["spread_points"] == "10"
                for row in rows if row["tf"] == "M15")
+
+
+def test_compact_rotation_m5_full_basket_false():
+    """compact_rotation works on M5 bars from load_bars(full_basket=False) without KeyError."""
+    # Create bars with 2-key forces (gbp/usd) and 8-key forces_8
+    base_forces = {c: 50.0 for c in rotation.CURRENCIES}
+    bars_by_tf = {"h1": [], "m15": [], "m5": []}
+    stamp = STAMP
+    for tf in ("h1", "m15", "m5"):
+        for i in range(25):
+            forces = {**base_forces, "gbp": 50 + i * 0.5, "usd": 50 - i * 0.3, "eur": 50 + i * 0.1}
+            # Simulate bar from load_bars(full_basket=False): 2-key forces + forces_8
+            bar = dict(
+                bar_end_ts=stamp, forces={"gbp": forces["gbp"], "usd": forces["usd"]},
+                forces_8=forces, sdi_quality_8="ok", sum8_warn_8=False,
+                close=1.25, open=1.25, high=1.251, low=1.249, spread_points=10,
+                is_rollover=False, sdi_quality="ok"
+            )
+            bars_by_tf[tf].append(bar)
+            stamp += 300
+    out = rotation.compact_rotation(bars_by_tf)
+    assert "M5" in out
+    # Should not raise KeyError on 'eur'
+
+
+def test_basket_view_synthetic_dict_no_sdi_quality():
+    """_basket_view handles synthetic dict without sdi_quality key (returns None)."""
+    synthetic = {"forces": {c: 50.0 for c in rotation.CURRENCIES}, "sum8_warn": False}
+    forces, quality, warn = rotation._basket_view(synthetic)
+    assert forces == synthetic["forces"]
+    assert quality is None
+    assert warn is False
